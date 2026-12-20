@@ -44,8 +44,9 @@ type Proxy struct {
 	authCfg     config.AuthConfig
 	signer      *auth.IdentitySigner        // Optional Ed25519 identity assertion / Taintwall gw_tok minter
 	pinner      *security.ToolPinner        // Optional Taintwall-compatible SHA-256 tool pinner
-	oauthMgr    *upstream.OAuthTokenManager // OAuth2 client_credentials & RFC 8693 token exchange
-	tracer      *telemetry.Exporter         // Optional async OTLP/HTTP trace exporter
+	oauthMgr     *upstream.OAuthTokenManager     // OAuth2 client_credentials & RFC 8693 token exchange
+	stdioClients map[string]*upstream.StdioClient // Inline stdio MCP child processes (transport: "stdio")
+	tracer       *telemetry.Exporter             // Optional async OTLP/HTTP trace exporter
 	eventBus    *telemetry.EventBus         // Live SSE RBAC/MCP event stream for Taintwall DAG ingestion
 	healthStop  context.CancelFunc
 	sessions    sync.Map                // map[string]SessionState (SSE session ID -> state)
@@ -81,10 +82,14 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 	upstreams := make(map[string]config.UpstreamConfig)
 	clients := make(map[string]*http.Client)
 	breakers := make(map[string]*gobreaker.CircuitBreaker)
+	stdioClients := make(map[string]*upstream.StdioClient)
 	defaultClient := &http.Client{Timeout: 30 * time.Second}
 
 	for _, u := range cfg.Upstreams {
 		upstreams[u.ID] = u
+		if u.Transport == config.TransportStdio {
+			stdioClients[u.ID] = upstream.NewStdioClient(u.Stdio)
+		}
 
 		// Check for mTLS config
 		if u.ClientCertFile != "" || u.CAFile != "" {
@@ -128,6 +133,7 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 		redis:        redisClient,
 		authCfg:      cfg.Auth,
 		oauthMgr:     upstream.NewOAuthTokenManager(defaultClient),
+		stdioClients: stdioClients,
 		eventBus:     telemetry.NewEventBus(),
 		rateLimitCfg: cfg.Server.RateLimit,
 		toolCacheTTL: 5 * time.Minute,
@@ -159,6 +165,24 @@ func (p *Proxy) SetTracer(exp *telemetry.Exporter) {
 	p.tracer = exp
 }
 
+// CloseStdioClients terminates all inline stdio MCP subprocesses cleanly.
+func (p *Proxy) CloseStdioClients() {
+	p.mu.Lock()
+	clients := p.stdioClients
+	p.stdioClients = make(map[string]*upstream.StdioClient)
+	p.mu.Unlock()
+	for _, sc := range clients {
+		sc.Close()
+	}
+}
+
+func (p *Proxy) getStdioClient(id string) (*upstream.StdioClient, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	sc, ok := p.stdioClients[id]
+	return sc, ok
+}
+
 // StopHealthChecks stops the background upstream health-check goroutine cleanly.
 func (p *Proxy) StopHealthChecks() {
 	p.mu.Lock()
@@ -175,9 +199,13 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 	newUpstreams := make(map[string]config.UpstreamConfig, len(cfg.Upstreams))
 	newClients := make(map[string]*http.Client, len(cfg.Upstreams))
 	newBreakers := make(map[string]*gobreaker.CircuitBreaker, len(cfg.Upstreams))
+	newStdio := make(map[string]*upstream.StdioClient)
 
 	for _, u := range cfg.Upstreams {
 		newUpstreams[u.ID] = u
+		if u.Transport == config.TransportStdio {
+			newStdio[u.ID] = upstream.NewStdioClient(u.Stdio)
+		}
 		if u.ClientCertFile != "" || u.CAFile != "" {
 			tlsConfig, err := identity.LoadClientTLSConfig(u.ClientCertFile, u.ClientKeyFile, u.CAFile)
 			if err != nil {
@@ -208,11 +236,17 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 	}
 
 	p.mu.Lock()
+	oldStdio := p.stdioClients
 	p.upstreams = newUpstreams
 	p.clients = newClients
 	p.breakers = newBreakers
+	p.stdioClients = newStdio
 	p.rateLimitCfg = cfg.Server.RateLimit
 	p.mu.Unlock()
+
+	for _, sc := range oldStdio {
+		sc.Close()
+	}
 
 	// Clear limiters safely without copying sync.Map
 	p.limiters.Range(func(key, _ any) bool {
@@ -339,6 +373,10 @@ func (p *Proxy) StartHealthChecks(interval time.Duration) {
 				return
 			case <-ticker.C:
 				for id, u := range p.snapshotUpstreams() {
+					if u.Transport == config.TransportStdio {
+						p.upstreamHealth.Store(id, true)
+						continue
+					}
 					healthURL := strings.TrimRight(u.BaseURL, "/") + "/healthz"
 					client := p.getClient(id)
 					req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)

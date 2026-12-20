@@ -502,6 +502,23 @@ func (p *Proxy) forwardWithContext(ctx context.Context, originalHeaders http.Hea
 }
 
 func (p *Proxy) forwardWithPrincipal(ctx context.Context, originalHeaders http.Header, u config.UpstreamConfig, body []byte, principal *auth.Principal, sessionID string) (*http.Response, error) {
+	// Inline local stdio MCP server transport (no separate cmd/adapter needed)
+	if u.Transport == config.TransportStdio {
+		sc, ok := p.getStdioClient(u.ID)
+		if !ok {
+			return nil, fmt.Errorf("stdio client not initialized for upstream %q", u.ID)
+		}
+		respBytes, err := sc.Exchange(ctx, body)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(string(respBytes))),
+		}, nil
+	}
+
 	targetURL := strings.TrimRight(u.BaseURL, "/")
 	if u.Transport != config.TransportStreamableHTTP {
 		targetURL += "/message"

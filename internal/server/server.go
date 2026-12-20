@@ -200,6 +200,7 @@ func (s *Server) Start() error {
 
 	// Graceful drain & cleanup
 	s.proxy.StopHealthChecks()
+	s.proxy.CloseStdioClients()
 	s.proxy.DrainSSESessions()
 	if s.tracer != nil {
 		s.tracer.Close()

@@ -176,7 +176,14 @@ type UpstreamTransport string
 const (
 	TransportHTTPMessage    UpstreamTransport = "http-message"    // Legacy / cmd/adapter: POST <base_url>/message
 	TransportStreamableHTTP UpstreamTransport = "streamable-http" // MCP 2025-03-26: POST <base_url> directly
+	TransportStdio          UpstreamTransport = "stdio"           // Inline local stdio MCP child process
 )
+
+type StdioConfig struct {
+	Cmd  string            `mapstructure:"cmd"`
+	Args []string          `mapstructure:"args"`
+	Env  map[string]string `mapstructure:"env"`
+}
 
 type IdentityForwardingConfig struct {
 	Mode     string `mapstructure:"mode"`     // "none" | "claims_header" | "signed_jwt" | "taintwall_gwtok"
@@ -187,7 +194,8 @@ type IdentityForwardingConfig struct {
 type UpstreamConfig struct {
 	ID                 string                   `mapstructure:"id"`
 	BaseURL            string                   `mapstructure:"base_url"`
-	Transport          UpstreamTransport        `mapstructure:"transport"` // "http-message" (default for legacy compat) or "streamable-http"
+	Transport          UpstreamTransport        `mapstructure:"transport"` // "http-message", "streamable-http", or "stdio"
+	Stdio              StdioConfig              `mapstructure:"stdio"`     // Used when transport == "stdio"
 	AuthType           AuthType                 `mapstructure:"auth_type"`
 	Auth               map[string]interface{}   `mapstructure:"auth"` // Flexible auth config
 	IdentityForwarding IdentityForwardingConfig `mapstructure:"identity_forwarding"`
