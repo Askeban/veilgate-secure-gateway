@@ -3,7 +3,7 @@ package policy
 import (
 	"testing"
 
-	"secure-mcp-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
 )
 
 func TestCELEngine_RulesAndPrecedence(t *testing.T) {

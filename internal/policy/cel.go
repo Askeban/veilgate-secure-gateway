@@ -9,7 +9,7 @@ import (
 	"cel.dev/cel-go/cel"
 	"gopkg.in/yaml.v3"
 
-	"secure-mcp-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
 )
 
 // EvalRequest is the rich context evaluated by CEL/OPA/Local policy engines.

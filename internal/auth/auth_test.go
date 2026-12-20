@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 )
 
 func signRS256(t *testing.T, kid string, priv *rsa.PrivateKey, claims map[string]any) string {

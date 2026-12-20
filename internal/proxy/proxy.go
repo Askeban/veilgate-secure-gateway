@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,17 +13,17 @@ import (
 	"sync"
 	"time"
 
-	"secure-mcp-gateway/internal/audit"
-	"secure-mcp-gateway/internal/auth"
-	"secure-mcp-gateway/internal/cache"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/identity"
-	"secure-mcp-gateway/internal/metrics"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
-	"secure-mcp-gateway/internal/security"
-	"secure-mcp-gateway/internal/telemetry"
-	"secure-mcp-gateway/internal/upstream"
+	"github.com/Askeban/veilgate-secure-gateway/internal/audit"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/cache"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/identity"
+	"github.com/Askeban/veilgate-secure-gateway/internal/metrics"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/security"
+	"github.com/Askeban/veilgate-secure-gateway/internal/telemetry"
+	"github.com/Askeban/veilgate-secure-gateway/internal/upstream"
 
 	"github.com/google/uuid"
 	"github.com/sony/gobreaker"
@@ -45,6 +46,7 @@ type Proxy struct {
 	pinner      *security.ToolPinner        // Optional Taintwall-compatible SHA-256 tool pinner
 	oauthMgr    *upstream.OAuthTokenManager // OAuth2 client_credentials & RFC 8693 token exchange
 	tracer      *telemetry.Exporter         // Optional async OTLP/HTTP trace exporter
+	eventBus    *telemetry.EventBus         // Live SSE RBAC/MCP event stream for Taintwall DAG ingestion
 	healthStop  context.CancelFunc
 	sessions    sync.Map                // map[string]SessionState (SSE session ID -> state)
 	mcpSessions sync.Map                // map[string]streamableSession (Streamable HTTP Mcp-Session-Id -> state)
@@ -126,9 +128,15 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 		redis:        redisClient,
 		authCfg:      cfg.Auth,
 		oauthMgr:     upstream.NewOAuthTokenManager(defaultClient),
+		eventBus:     telemetry.NewEventBus(),
 		rateLimitCfg: cfg.Server.RateLimit,
 		toolCacheTTL: 5 * time.Minute,
 	}
+}
+
+// EventBus returns the live MCP/RBAC event bus (for GET /internal/events/stream).
+func (p *Proxy) EventBus() *telemetry.EventBus {
+	return p.eventBus
 }
 
 // SetAuthenticator configures the inbound Authenticator chain (OIDC/JWT, SPIFFE, Taintwall gw_tok, mTLS, API key).
@@ -434,12 +442,37 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	auditRec.RequestID = requestID
 
-	// 2.1 Security Checks
-	// TODO: Get Role from Header (API Key) correctly
+	// 2.1 Unified Authentication (OIDC/JWT, SPIFFE, Taintwall gw_tok, mTLS, API Key)
+	principal, authErr := p.authenticateRequest(r)
+	if authErr != nil && !errors.Is(authErr, auth.ErrNotApplicable) {
+		auth.WriteUnauthorizedChallenge(w, p.authCfg.MCPOAuth, "Unauthorized: "+authErr.Error())
+		return
+	}
+	if principal == nil && p.authCfg.RequireAuth {
+		auth.WriteUnauthorizedChallenge(w, p.authCfg.MCPOAuth, "Unauthorized: credentials required")
+		return
+	}
+
 	apiKey := r.Header.Get("X-API-Key")
-	role := p.policy.GetRole(apiKey)
+	role := ""
+	rlKey := apiKey
+	if principal != nil {
+		role = principal.PrimaryRole()
+		auditRec.UserIdentity = principal.Subject
+		auditRec.AuthMethod = principal.AuthMethod
+		auditRec.SPIFFEID = principal.SPIFFEID
+		if rlKey == "" {
+			rlKey = principal.Subject
+		}
+	} else {
+		role = p.policy.GetRole(apiKey)
+	}
+	auditRec.SessionID = strings.TrimSpace(r.Header.Get("X-Session-ID"))
+	auditRec.AgentID = strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+	auditRec.TraceID = parseTraceparent(r.Header.Get("traceparent"))
+
 	// Rate Limit Check
-	if !p.allowRequest(apiKey, role) {
+	if !p.allowRequest(rlKey, role) {
 		metrics.RateLimitsExceededTotal.WithLabelValues(role).Inc()
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "429", upstreamID).Inc()
 		p.writeRPCError(w, req.ID, -32005, "Rate limit exceeded")
@@ -451,9 +484,17 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Defer check if method is standard MCP tools/call, because the real tool is inside params.
 	if toolName != "tools/call" && toolName != "call_tool" {
-		if !p.policy.AllowTool(role, toolName) {
+		dec := p.evaluatePolicy(policy.EvalRequest{
+			Principal: principal,
+			Method:    req.Method,
+			Upstream:  upstreamID,
+			Tool:      toolName,
+		})
+		auditRec.PolicyRuleID = dec.RuleID
+		if !dec.Allow {
 			metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", role, "deny").Inc()
 			metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
+			p.publishToolEvent(auditRec, principal, upstreamID, "deny", false)
 			p.writeRPCError(w, req.ID, -32001, "Permission Denied: Tool not allowed")
 			return
 		}
@@ -470,20 +511,28 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		metrics.PolicyEvaluationsTotal.WithLabelValues("allow_function", role, "allow").Inc()
 	}
 
-	// Policy Check for tools/call (specific audit logging)
+	// Policy Check for tools/call (specific audit logging + CEL args)
 	if req.Method == "tools/call" || req.Method == "call_tool" {
 		auditRec.Action = "tools/call"
-		// Try to extract tool name from Params for audit
-		// Simple approach: unmarshal params to map
-		var params map[string]interface{}
-		_ = json.Unmarshal(req.Params, &params)
-		if name, ok := params["name"].(string); ok {
-			auditRec.ToolName = name
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
 		}
+		_ = json.Unmarshal(req.Params, &params)
+		auditRec.ToolName = params.Name
 
-		if !p.policy.AllowTool(role, auditRec.ToolName) {
+		dec := p.evaluatePolicy(policy.EvalRequest{
+			Principal: principal,
+			Method:    req.Method,
+			Upstream:  upstreamID,
+			Tool:      auditRec.ToolName,
+			Arguments: params.Arguments,
+		})
+		auditRec.PolicyRuleID = dec.RuleID
+		if !dec.Allow {
 			auditRec.Status = "denied_policy"
 			auditRec.Log()
+			p.publishToolEvent(auditRec, principal, upstreamID, "deny", false)
 			p.writeRPCError(w, req.ID, -32001, "Policy denied tool: "+auditRec.ToolName)
 			return
 		}
@@ -494,6 +543,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
 		auditRec.Status = "security_block_input"
 		auditRec.Log()
+		p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
 		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
 		return
@@ -502,11 +552,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	slog.Debug("Forwarding request", "method", req.Method, "upstream", upstreamID, "role", role)
 
 	// 3. Forward to Upstream
-	// We need to capture the response to hash it.
-	// We can use a custom writer, but Proxying via p.forward returns *http.Response
-	// so we can just read that body.
 	startTime := time.Now()
-	upstreamResp, err := p.forwardWithContext(r.Context(), r.Header, upstream, bodyBytes)
+	upstreamResp, err := p.forwardWithPrincipal(r.Context(), r.Header, upstream, bodyBytes, principal, auditRec.SessionID)
 	auditRec.Latency = time.Since(startTime).Milliseconds()
 
 	if err != nil {
@@ -546,7 +593,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	safeBody := p.scanner.ScanOutput(string(respBodyBytes))
 
 	// Audit Redaction Check
-	if safeBody != string(respBodyBytes) {
+	redacted := safeBody != string(respBodyBytes)
+	if redacted {
 		auditRec.Status = "success_redacted"
 		// Optionally update hash to reflect what was actually sent
 		auditRec.OutputHash = audit.ComputeHash([]byte(safeBody))
@@ -554,6 +602,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		auditRec.Status = "success"
 	}
 	auditRec.Log()
+	p.publishToolEvent(auditRec, principal, upstreamID, "allow", redacted)
 
 	// Write Response headers
 	for k, vv := range upstreamResp.Header {

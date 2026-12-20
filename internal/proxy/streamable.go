@@ -10,13 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"secure-mcp-gateway/internal/audit"
-	"secure-mcp-gateway/internal/auth"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/metrics"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
-	"secure-mcp-gateway/internal/telemetry"
+	"github.com/Askeban/veilgate-secure-gateway/internal/audit"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/metrics"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/telemetry"
 
 	"github.com/google/uuid"
 )
@@ -244,6 +244,7 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 			auditRec.Status = "denied_tool_pin_" + reason
 			auditRec.Log()
 			p.recordSpan(spanStart, auditRec, upstreamID, false)
+			p.publishToolEvent(auditRec, principal, upstreamID, "pin_block", false)
 			p.writeRPCError(w, req.ID, -32006, "Tool pin violation ("+reason+"): "+params.Name)
 			return
 		}
@@ -267,6 +268,7 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 		auditRec.Status = "denied_policy"
 		auditRec.Log()
 		p.recordSpan(spanStart, auditRec, upstreamID, false)
+		p.publishToolEvent(auditRec, principal, upstreamID, "deny", false)
 		p.writeRPCError(w, req.ID, -32001, "Policy denied tool: "+params.Name)
 		return
 	}
@@ -277,6 +279,7 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 		auditRec.Status = "security_block_input"
 		auditRec.Log()
 		p.recordSpan(spanStart, auditRec, upstreamID, false)
+		p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
 		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
 		return
 	}
@@ -326,17 +329,48 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 
 	safeResp := p.scanner.ScanOutput(string(respBytes))
 	auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
-	if safeResp != string(respBytes) {
+	redacted := safeResp != string(respBytes)
+	if redacted {
 		auditRec.Status = "success_redacted"
 	} else {
 		auditRec.Status = "success"
 	}
 	auditRec.Log()
 	p.recordSpan(spanStart, auditRec, upstreamID, true)
+	p.publishToolEvent(auditRec, principal, upstreamID, "allow", redacted)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write([]byte(safeResp))
+}
+
+func (p *Proxy) publishToolEvent(rec *audit.AuditRecord, principal *auth.Principal, upstreamID, decision string, redacted bool) {
+	if p.eventBus == nil || rec == nil {
+		return
+	}
+	ev := telemetry.ToolCallEvent{
+		EventID:        rec.EventID,
+		Timestamp:      rec.Timestamp,
+		SessionID:      rec.SessionID,
+		AgentID:        rec.AgentID,
+		TraceID:        rec.TraceID,
+		Subject:        rec.UserIdentity,
+		AuthMethod:     rec.AuthMethod,
+		SPIFFEID:       rec.SPIFFEID,
+		Upstream:       upstreamID,
+		Method:         rec.Action,
+		Tool:           rec.ToolName,
+		PolicyDecision: decision,
+		PolicyRuleID:   rec.PolicyRuleID,
+		DLPRedacted:    redacted,
+		LatencyMS:      rec.Latency,
+	}
+	if principal != nil {
+		ev.ParentSessionID = principal.ParentSessionID
+		ev.Roles = principal.Roles
+		ev.Scopes = principal.Scopes
+	}
+	p.eventBus.Publish(ev)
 }
 
 func (p *Proxy) evaluatePolicy(req policy.EvalRequest) policy.Decision {

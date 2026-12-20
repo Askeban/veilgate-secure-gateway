@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 
 	"github.com/sony/gobreaker"
 	"golang.org/x/time/rate"

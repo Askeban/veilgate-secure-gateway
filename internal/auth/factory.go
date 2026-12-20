@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 )
 
 // BuildChain constructs the configured inbound Authenticator chain in strict priority order:

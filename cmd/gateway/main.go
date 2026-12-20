@@ -7,14 +7,14 @@ import (
 	"os"
 	"strings"
 
-	"secure-mcp-gateway/internal/audit"
-	"secure-mcp-gateway/internal/auth"
-	"secure-mcp-gateway/internal/cache"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
-	"secure-mcp-gateway/internal/security"
-	"secure-mcp-gateway/internal/server"
+	"github.com/Askeban/veilgate-secure-gateway/internal/audit"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/cache"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/security"
+	"github.com/Askeban/veilgate-secure-gateway/internal/server"
 )
 
 func main() {

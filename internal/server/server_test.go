@@ -7,7 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 )
 
 // Mock Policy Engine

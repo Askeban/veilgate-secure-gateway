@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/auth"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
 )
 
 func TestProxy_StreamableHTTP_TaintwallAndSPIFFE(t *testing.T) {

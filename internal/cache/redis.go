@@ -4,7 +4,7 @@ import (
 	"context"
 	"log/slog"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 
 	"github.com/redis/go-redis/v9"
 )

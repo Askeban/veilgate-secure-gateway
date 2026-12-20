@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"strings"
 
-	"secure-mcp-gateway/internal/metrics"
+	"github.com/Askeban/veilgate-secure-gateway/internal/metrics"
 )
 
 // DLPRules defines configurable DLP patterns loaded from JSON

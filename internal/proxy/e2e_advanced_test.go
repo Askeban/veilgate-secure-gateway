@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
 )
 
 type syncRecorder struct {

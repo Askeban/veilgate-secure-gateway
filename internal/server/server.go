@@ -11,15 +11,15 @@ import (
 	"time"
 
 	"log/slog"
-	"secure-mcp-gateway/internal/auth"
-	"secure-mcp-gateway/internal/cache"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/identity"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/proxy"
-	"secure-mcp-gateway/internal/scanner"
-	"secure-mcp-gateway/internal/security"
-	"secure-mcp-gateway/internal/telemetry"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/cache"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/identity"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/proxy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/security"
+	"github.com/Askeban/veilgate-secure-gateway/internal/telemetry"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
@@ -99,6 +99,9 @@ func (s *Server) routes() {
 		slog.Info("Enabling role resolution bridge", "path", "/internal/auth/resolve")
 		s.router.HandleFunc("POST /internal/auth/resolve", auth.NewRoleResolveHandler(s.authChain))
 	}
+
+	// Real-time MCP/RBAC event stream (SSE) for Taintwall DAG ingestion
+	s.router.HandleFunc("GET /internal/events/stream", s.proxy.EventBus().StreamHandler)
 
 	// MCP OAuth 2.1 Protected Resource Metadata (RFC 9728)
 	if s.cfg.Auth.MCPOAuth.Enabled {

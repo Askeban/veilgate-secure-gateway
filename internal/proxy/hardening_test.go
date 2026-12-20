@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 )
 
 // --- Test X-Request-ID Propagation ---

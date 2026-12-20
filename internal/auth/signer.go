@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 
 	"github.com/google/uuid"
 )

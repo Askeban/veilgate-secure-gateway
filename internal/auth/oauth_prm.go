@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 )
 
 // ProtectedResourceMetadata implements RFC 9728 (OAuth 2.0 Protected Resource Metadata)

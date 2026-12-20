@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/audit"
-	"secure-mcp-gateway/internal/auth"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
-	"secure-mcp-gateway/internal/security"
-	"secure-mcp-gateway/internal/telemetry"
+	"github.com/Askeban/veilgate-secure-gateway/internal/audit"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/security"
+	"github.com/Askeban/veilgate-secure-gateway/internal/telemetry"
 )
 
 func signTestEdDSA(t *testing.T, kid string, priv ed25519.PrivateKey, claims map[string]any) string {
@@ -300,6 +300,33 @@ func TestEnterpriseE2E_FullWorkflows(t *testing.T) {
 		_ = json.Unmarshal(w.Body.Bytes(), &rr)
 		if !rr.Authenticated || rr.AgentProfile != "platform-admin" || rr.Subject != "sauransh@corp.internal" {
 			t.Fatalf("unexpected role resolve response: %+v", rr)
+		}
+	})
+
+	// Workflow E: Real-Time RBAC/MCP Event Stream for Taintwall DAG construction
+	t.Run("Workflow E: Real-time EventBus emits RBAC tool call events for Taintwall DAG", func(t *testing.T) {
+		ch, unsub := p.EventBus().Subscribe()
+		defer unsub()
+
+		body := `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"k8s_getPods","arguments":{"namespace":"payments"}},"id":9}`
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+userJWT)
+		req.Header.Set("X-Session-ID", "sess_dag_stream_1")
+		req.Header.Set("X-Agent-ID", "planner-agent")
+		w := httptest.NewRecorder()
+		p.HandleStreamableHTTP(w, req)
+
+		select {
+		case raw := <-ch:
+			var ev telemetry.ToolCallEvent
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatalf("unmarshal event: %v", err)
+			}
+			if ev.Tool != "k8s_getPods" || ev.PolicyDecision != "allow" || ev.PolicyRuleID != "platform-admin-allow" || ev.SessionID != "sess_dag_stream_1" || ev.AgentID != "planner-agent" {
+				t.Fatalf("unexpected DAG stream event: %+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timeout waiting for real-time DAG event")
 		}
 	})
 
