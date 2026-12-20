@@ -11,17 +11,52 @@ import (
 type Config struct {
 	Server    ServerConfig     `mapstructure:"server"`
 	Auth      AuthConfig       `mapstructure:"auth"`
+	Policy    PolicyConfig     `mapstructure:"policy"`
+	Security  SecurityConfig   `mapstructure:"security"`
+	Telemetry TelemetryConfig  `mapstructure:"telemetry"`
 	Log       LogConfig        `mapstructure:"log"`
 	Upstreams []UpstreamConfig `mapstructure:"upstreams"`
 }
 
+type PolicyConfig struct {
+	Engine        string `mapstructure:"engine"`         // "cel" | "opa" | "local" (overrides server.policy_type when set)
+	DefaultEffect string `mapstructure:"default_effect"` // "deny" (default) | "allow"
+	RulesPath     string `mapstructure:"rules_path"`     // YAML/JSON CEL rules file
+}
+
+type SecurityConfig struct {
+	ToolPinning ToolPinningConfig `mapstructure:"tool_pinning"`
+}
+
+type ToolPinningConfig struct {
+	Mode     string            `mapstructure:"mode"`     // "off" | "observe" | "enforce"
+	Lockfile string            `mapstructure:"lockfile"` // e.g. "tools.lock.json"
+	Pins     map[string]string `mapstructure:"pins"`     // optional inline tool -> sha256
+}
+
+type TelemetryConfig struct {
+	OTLPEndpoint   string `mapstructure:"otlp_endpoint"`    // e.g. "http://otel-collector:4318/v1/traces"
+	ServiceName    string `mapstructure:"service_name"`     // default "veilgate-secure-gateway"
+	HashChainAudit bool   `mapstructure:"hash_chain_audit"` // SHA-256 tamper-evident audit chain
+}
+
 type AuthConfig struct {
-	RequireAuth    bool              `mapstructure:"require_auth"`
-	MCPOAuth       MCPOAuthConfig    `mapstructure:"mcp_oauth"`
-	JWT            JWTAuthConfig     `mapstructure:"jwt"`
-	SPIFFE         SPIFFEAuthConfig  `mapstructure:"spiffe"`
-	TaintwallGwTok GwTokAuthConfig   `mapstructure:"taintwall_gwtok"`
-	APIKeys        APIKeyAuthConfig  `mapstructure:"api_keys"`
+	RequireAuth        bool                 `mapstructure:"require_auth"`
+	MCPOAuth           MCPOAuthConfig       `mapstructure:"mcp_oauth"`
+	JWT                JWTAuthConfig        `mapstructure:"jwt"`
+	SPIFFE             SPIFFEAuthConfig     `mapstructure:"spiffe"`
+	TaintwallGwTok     GwTokAuthConfig      `mapstructure:"taintwall_gwtok"`
+	IdentitySigner     IdentitySignerConfig `mapstructure:"identity_signer"`
+	RoleResolveEnabled bool                 `mapstructure:"role_resolve_enabled"`
+	APIKeys            APIKeyAuthConfig     `mapstructure:"api_keys"`
+}
+
+type IdentitySignerConfig struct {
+	Enabled       bool   `mapstructure:"enabled"`
+	KeyID         string `mapstructure:"key_id"`          // kid header for signed assertions / gw_tok
+	Issuer        string `mapstructure:"issuer"`          // default "veilgate"
+	PrivateKeyPEM string `mapstructure:"private_key_pem"` // env:// or file:// or raw PEM (auto-generates ephemeral Ed25519 if empty)
+	TTLSeconds    int    `mapstructure:"ttl_seconds"`     // default 60
 }
 
 type MCPOAuthConfig struct {
@@ -125,12 +160,15 @@ type LogConfig struct {
 type AuthType string
 
 const (
-	AuthTypeNone    AuthType = "none"
-	AuthTypeApiKey  AuthType = "api-key"
-	AuthTypeBearer  AuthType = "bearer"
-	AuthTypeBasic   AuthType = "basic"
-	AuthTypeMTLS    AuthType = "mtls"
-	AuthTypeForward AuthType = "forward"
+	AuthTypeNone          AuthType = "none"
+	AuthTypeApiKey        AuthType = "api-key"
+	AuthTypeBearer        AuthType = "bearer"
+	AuthTypeBasic         AuthType = "basic"
+	AuthTypeMTLS          AuthType = "mtls"
+	AuthTypeForward       AuthType = "forward"
+	AuthTypeClientCreds   AuthType = "oauth2_client_credentials"
+	AuthTypeTokenExchange AuthType = "rfc8693_token_exchange"
+	AuthTypeSPIFFEJWTSVID AuthType = "spiffe_jwt"
 )
 
 type UpstreamTransport string
@@ -140,12 +178,19 @@ const (
 	TransportStreamableHTTP UpstreamTransport = "streamable-http" // MCP 2025-03-26: POST <base_url> directly
 )
 
+type IdentityForwardingConfig struct {
+	Mode     string `mapstructure:"mode"`     // "none" | "claims_header" | "signed_jwt" | "taintwall_gwtok"
+	Header   string `mapstructure:"header"`   // default "X-Veilgate-Identity" (or "Authorization" for taintwall_gwtok)
+	Audience string `mapstructure:"audience"` // target aud for signed_jwt / taintwall_gwtok
+}
+
 type UpstreamConfig struct {
-	ID        string                 `mapstructure:"id"`
-	BaseURL   string                 `mapstructure:"base_url"`
-	Transport UpstreamTransport      `mapstructure:"transport"` // "http-message" (default for legacy compat) or "streamable-http"
-	AuthType  AuthType               `mapstructure:"auth_type"`
-	Auth      map[string]interface{} `mapstructure:"auth"` // Flexible auth config
+	ID                 string                   `mapstructure:"id"`
+	BaseURL            string                   `mapstructure:"base_url"`
+	Transport          UpstreamTransport        `mapstructure:"transport"` // "http-message" (default for legacy compat) or "streamable-http"
+	AuthType           AuthType                 `mapstructure:"auth_type"`
+	Auth               map[string]interface{}   `mapstructure:"auth"` // Flexible auth config
+	IdentityForwarding IdentityForwardingConfig `mapstructure:"identity_forwarding"`
 	// mTLS for Upstream
 	ClientCertFile string `mapstructure:"client_cert_file"`
 	ClientKeyFile  string `mapstructure:"client_key_file"`

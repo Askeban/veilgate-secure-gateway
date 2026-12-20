@@ -18,28 +18,56 @@ import (
 	"secure-mcp-gateway/internal/policy"
 	"secure-mcp-gateway/internal/proxy"
 	"secure-mcp-gateway/internal/scanner"
+	"secure-mcp-gateway/internal/security"
+	"secure-mcp-gateway/internal/telemetry"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type Server struct {
-	cfg    *config.Config
-	router *http.ServeMux
-	proxy  *proxy.Proxy
+	cfg       *config.Config
+	router    *http.ServeMux
+	proxy     *proxy.Proxy
+	authChain auth.Authenticator
+	tracer    *telemetry.Exporter
 }
 
 func NewServer(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector, redisClient *cache.Client) *Server {
 	mux := http.NewServeMux()
 	p := proxy.NewProxy(cfg, pol, sc, redisClient)
-	if authChain, err := auth.BuildChain(cfg.Auth, pol); err != nil {
+	var authChain auth.Authenticator
+	if c, err := auth.BuildChain(cfg.Auth, pol); err != nil {
 		slog.Error("Failed to initialize auth chain, falling back to legacy API key auth", "err", err)
 	} else {
-		p.SetAuthenticator(authChain)
+		authChain = c
+		p.SetAuthenticator(c)
 	}
+	if cfg.Auth.IdentitySigner.Enabled {
+		if signer, err := auth.NewIdentitySigner(cfg.Auth.IdentitySigner); err != nil {
+			slog.Error("Failed to initialize identity signer", "err", err)
+		} else {
+			p.SetIdentitySigner(signer)
+			slog.Info("Identity signer enabled", "kid", signer.KeyID())
+		}
+	}
+	if tp, err := security.NewToolPinner(cfg.Security.ToolPinning.Mode, cfg.Security.ToolPinning.Lockfile, cfg.Security.ToolPinning.Pins); err != nil {
+		slog.Error("Failed to initialize tool pinner", "err", err)
+	} else if tp.Mode() != security.PinModeOff {
+		p.SetToolPinner(tp)
+		slog.Info("Tool pinning enabled", "mode", tp.Mode())
+	}
+	tracer := telemetry.NewExporter(cfg.Telemetry.OTLPEndpoint, cfg.Telemetry.ServiceName)
+	if tracer != nil {
+		p.SetTracer(tracer)
+		slog.Info("OTLP trace exporter enabled", "endpoint", cfg.Telemetry.OTLPEndpoint)
+	}
+
 	s := &Server{
-		cfg:    cfg,
-		router: mux,
-		proxy:  p,
+		cfg:       cfg,
+		router:    mux,
+		proxy:     p,
+		authChain: authChain,
+		tracer:    tracer,
 	}
 	s.routes()
 
@@ -55,11 +83,22 @@ func (s *Server) GetProxy() *proxy.Proxy {
 }
 
 func (s *Server) routes() {
-	// Basic health check
+	// Health, liveness, and readiness probes
 	s.router.HandleFunc("GET /healthz", s.healthHandler)
+	s.router.HandleFunc("GET /readyz", s.healthHandler)
+	s.router.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"alive"}`))
+	})
 
 	// Metrics endpoint for Prometheus scraper
 	s.router.Handle("GET /metrics", promhttp.Handler())
+
+	// Optional Taintwall / Sidecar Role Resolution Bridge
+	if s.cfg.Auth.RoleResolveEnabled && s.authChain != nil {
+		slog.Info("Enabling role resolution bridge", "path", "/internal/auth/resolve")
+		s.router.HandleFunc("POST /internal/auth/resolve", auth.NewRoleResolveHandler(s.authChain))
+	}
 
 	// MCP OAuth 2.1 Protected Resource Metadata (RFC 9728)
 	if s.cfg.Auth.MCPOAuth.Enabled {
@@ -156,8 +195,12 @@ func (s *Server) Start() error {
 	<-done
 	slog.Info("Server stopping...")
 
-	// Graceful SSE drain: notify connected SSE clients
+	// Graceful drain & cleanup
+	s.proxy.StopHealthChecks()
 	s.proxy.DrainSSESessions()
+	if s.tracer != nil {
+		s.tracer.Close()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

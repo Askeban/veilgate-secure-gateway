@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-veilgate
+  labels:
+    app.kubernetes.io/name: veilgate
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: veilgate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: veilgate
+    spec:
+      containers:
+        - name: veilgate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/veilgate/config.yaml"]
+          ports:
+            - name: http
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.spiffe.enabled }}
+          volumeMounts:
+            - name: spire-agent-socket
+              mountPath: /run/spire/sockets
+              readOnly: true
+          {{- end }}
+      {{- if .Values.spiffe.enabled }}
+      volumes:
+        - name: spire-agent-socket
+          hostPath:
+            path: {{ .Values.spiffe.socketHostPath }}
+            type: Directory
+      {{- end }}

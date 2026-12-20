@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +20,9 @@ import (
 	"secure-mcp-gateway/internal/metrics"
 	"secure-mcp-gateway/internal/policy"
 	"secure-mcp-gateway/internal/scanner"
+	"secure-mcp-gateway/internal/security"
+	"secure-mcp-gateway/internal/telemetry"
+	"secure-mcp-gateway/internal/upstream"
 
 	"github.com/google/uuid"
 	"github.com/sony/gobreaker"
@@ -39,6 +41,11 @@ type Proxy struct {
 	redis       *cache.Client           // Distributed cache
 	authChain   auth.Authenticator      // Optional enterprise/SPIFFE/Taintwall auth chain
 	authCfg     config.AuthConfig
+	signer      *auth.IdentitySigner        // Optional Ed25519 identity assertion / Taintwall gw_tok minter
+	pinner      *security.ToolPinner        // Optional Taintwall-compatible SHA-256 tool pinner
+	oauthMgr    *upstream.OAuthTokenManager // OAuth2 client_credentials & RFC 8693 token exchange
+	tracer      *telemetry.Exporter         // Optional async OTLP/HTTP trace exporter
+	healthStop  context.CancelFunc
 	sessions    sync.Map                // map[string]SessionState (SSE session ID -> state)
 	mcpSessions sync.Map                // map[string]streamableSession (Streamable HTTP Mcp-Session-Id -> state)
 
@@ -118,6 +125,7 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 		breakers:     breakers,
 		redis:        redisClient,
 		authCfg:      cfg.Auth,
+		oauthMgr:     upstream.NewOAuthTokenManager(defaultClient),
 		rateLimitCfg: cfg.Server.RateLimit,
 		toolCacheTTL: 5 * time.Minute,
 	}
@@ -126,6 +134,32 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 // SetAuthenticator configures the inbound Authenticator chain (OIDC/JWT, SPIFFE, Taintwall gw_tok, mTLS, API key).
 func (p *Proxy) SetAuthenticator(a auth.Authenticator) {
 	p.authChain = a
+}
+
+// SetIdentitySigner configures the outbound Ed25519 identity assertion / Taintwall gw_tok minter.
+func (p *Proxy) SetIdentitySigner(s *auth.IdentitySigner) {
+	p.signer = s
+}
+
+// SetToolPinner configures Taintwall-compatible SHA-256 tool definition pinning.
+func (p *Proxy) SetToolPinner(tp *security.ToolPinner) {
+	p.pinner = tp
+}
+
+// SetTracer configures the async OTLP/HTTP trace exporter.
+func (p *Proxy) SetTracer(exp *telemetry.Exporter) {
+	p.tracer = exp
+}
+
+// StopHealthChecks stops the background upstream health-check goroutine cleanly.
+func (p *Proxy) StopHealthChecks() {
+	p.mu.Lock()
+	cancel := p.healthStop
+	p.healthStop = nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // ReloadConfig updates proxy internals when config changes (hot-reload)
@@ -278,23 +312,40 @@ func (p *Proxy) allowRequest(apiKey string, role string) bool {
 	return p.getLimiter(apiKey, role).Allow()
 }
 
-// StartHealthChecks begins periodic health checking of all upstreams
+// StartHealthChecks begins periodic health checking of all upstreams.
 func (p *Proxy) StartHealthChecks(interval time.Duration) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	if p.healthStop != nil {
+		p.healthStop()
+	}
+	p.healthStop = cancel
+	p.mu.Unlock()
+
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for range ticker.C {
-			for id, u := range p.snapshotUpstreams() {
-				healthURL := strings.TrimRight(u.BaseURL, "/") + "/healthz"
-				client := p.getClient(id)
-				resp, err := client.Get(healthURL)
-				healthy := err == nil && resp != nil && resp.StatusCode == http.StatusOK
-				if resp != nil {
-					resp.Body.Close()
-				}
-				p.upstreamHealth.Store(id, healthy)
-				if !healthy {
-					slog.Warn("Upstream health check failed", "upstream", id, "err", err)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				for id, u := range p.snapshotUpstreams() {
+					healthURL := strings.TrimRight(u.BaseURL, "/") + "/healthz"
+					client := p.getClient(id)
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+					if err != nil {
+						continue
+					}
+					resp, err := client.Do(req)
+					healthy := err == nil && resp != nil && resp.StatusCode == http.StatusOK
+					if resp != nil {
+						resp.Body.Close()
+					}
+					p.upstreamHealth.Store(id, healthy)
+					if !healthy {
+						slog.Warn("Upstream health check failed", "upstream", id, "err", err)
+					}
 				}
 			}
 		}
@@ -530,6 +581,10 @@ func (p *Proxy) forward(originalHeaders http.Header, u config.UpstreamConfig, bo
 }
 
 func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u config.UpstreamConfig) {
+	p.injectAuthWithPrincipal(req.Context(), originalHeaders, req, u, nil, "")
+}
+
+func (p *Proxy) injectAuthWithPrincipal(ctx context.Context, originalHeaders http.Header, req *http.Request, u config.UpstreamConfig, principal *auth.Principal, sessionID string) {
 	switch u.AuthType {
 	case config.AuthTypeApiKey:
 		if key, ok := u.Auth["key"].(string); ok {
@@ -537,11 +592,15 @@ func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u con
 			if h, exists := u.Auth["header"].(string); exists {
 				header = h
 			}
-			req.Header.Set(header, os.ExpandEnv(key)) // Simplest case, or Bearer ...
+			if resolved, err := upstream.ResolveSecret(key); err == nil && resolved != "" {
+				req.Header.Set(header, resolved)
+			}
 		}
 	case config.AuthTypeBearer:
 		if token, ok := u.Auth["token"].(string); ok {
-			req.Header.Set("Authorization", "Bearer "+os.ExpandEnv(token))
+			if resolved, err := upstream.ResolveSecret(token); err == nil && resolved != "" {
+				req.Header.Set("Authorization", "Bearer "+resolved)
+			}
 		}
 	case config.AuthTypeForward:
 		// Forward the Authorization header from the original client request
@@ -554,8 +613,75 @@ func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u con
 				req.Header.Set(headerToForward, val)
 			}
 		}
+	case config.AuthTypeClientCreds:
+		if p.oauthMgr != nil {
+			tokenURL, _ := u.Auth["token_url"].(string)
+			clientID, _ := u.Auth["client_id"].(string)
+			clientSecret, _ := u.Auth["client_secret"].(string)
+			scope, _ := u.Auth["scope"].(string)
+			if tok, err := p.oauthMgr.GetClientCredentialsToken(ctx, u.ID, tokenURL, clientID, clientSecret, scope); err == nil {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			} else {
+				slog.Warn("OAuth2 client_credentials fetch failed", "upstream", u.ID, "err", err)
+			}
+		}
+	case config.AuthTypeTokenExchange:
+		if p.oauthMgr != nil && principal != nil {
+			tokenURL, _ := u.Auth["token_url"].(string)
+			clientID, _ := u.Auth["client_id"].(string)
+			clientSecret, _ := u.Auth["client_secret"].(string)
+			audience, _ := u.Auth["audience"].(string)
+			scope, _ := u.Auth["scope"].(string)
+			if tok, err := p.oauthMgr.ExchangeToken(ctx, u.ID, principal.Subject, tokenURL, clientID, clientSecret, principal.RawToken, audience, scope); err == nil {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			} else {
+				slog.Warn("RFC 8693 token exchange failed", "upstream", u.ID, "subject", principal.Subject, "err", err)
+			}
+		}
 	}
-	// TODO: Add mTLS support in client creation, not here
+
+	// Outbound Identity Propagation (Signed JWT / Taintwall gw_tok / Claims Header)
+	switch strings.ToLower(strings.TrimSpace(u.IdentityForwarding.Mode)) {
+	case "claims_header":
+		if principal != nil {
+			hdr := u.IdentityForwarding.Header
+			if hdr == "" {
+				hdr = "X-Veilgate-Identity"
+			}
+			b, _ := json.Marshal(map[string]any{
+				"subject":     principal.Subject,
+				"auth_method": principal.AuthMethod,
+				"spiffe_id":   principal.SPIFFEID,
+				"roles":       principal.Roles,
+				"scopes":      principal.Scopes,
+			})
+			req.Header.Set(hdr, string(b))
+		}
+	case "signed_jwt":
+		if p.signer != nil && principal != nil {
+			hdr := u.IdentityForwarding.Header
+			if hdr == "" {
+				hdr = "X-Veilgate-Identity"
+			}
+			if tok, err := p.signer.MintIdentityJWT(principal, u.IdentityForwarding.Audience, sessionID); err == nil {
+				req.Header.Set(hdr, tok)
+			}
+		}
+	case "taintwall_gwtok":
+		if p.signer != nil && principal != nil {
+			hdr := u.IdentityForwarding.Header
+			if hdr == "" {
+				hdr = "Authorization"
+			}
+			if tok, err := p.signer.MintTaintwallGwTok(principal, u.IdentityForwarding.Audience, sessionID); err == nil {
+				if strings.EqualFold(hdr, "Authorization") {
+					req.Header.Set(hdr, "Bearer "+tok)
+				} else {
+					req.Header.Set(hdr, tok)
+				}
+			}
+		}
+	}
 }
 
 func (p *Proxy) writeRPCError(w http.ResponseWriter, id any, code int, msg string) {
@@ -900,6 +1026,13 @@ func (p *Proxy) AggregateTools(id any, role string) JSONRPCResp {
 					mu.Lock()
 					for _, t := range r.Result.Tools {
 						namespacedName := fmt.Sprintf("%s_%s", u.ID, t.Name)
+						// Verify tool definition hash pin (anti-rug-pull)
+						if p.pinner != nil {
+							res := p.pinner.VerifyTool(namespacedName, t.Description, t.InputSchema)
+							if !res.Allowed {
+								continue
+							}
+						}
 						t.Name = namespacedName
 						allTools = append(allTools, t)
 					}

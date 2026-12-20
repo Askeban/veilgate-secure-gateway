@@ -16,7 +16,11 @@ jobs:
           go-version: "1.24"
       - name: Build binaries
         run: |
-          go build ./cmd/gateway
-          go build ./cmd/adapter
-      - name: Run tests with race detector
-        run: go test -race -v ./...
+          go build -o ./gateway ./cmd/gateway
+          go build -o ./adapter ./cmd/adapter
+      - name: Validate default config
+        run: ./gateway --validate --config config.yaml
+      - name: Run full test suite with race detector
+        run: go test -race -count=1 -v ./...
+      - name: Run CEL policy latency benchmark
+        run: go test -run=^$ -bench=BenchmarkCEL -benchmem ./internal/policy

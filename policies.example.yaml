@@ -1,0 +1,36 @@
+# Example Veilgate in-process CEL authorization policies (<100µs evaluation).
+# Set `policy.engine: "cel"` and `policy.rules_path: "policies.example.yaml"` in config.yaml.
+default_effect: "deny"
+
+policies:
+  # Explicit deny: never allow destructive kubectl/k8s actions in kube-system
+  - id: "deny-kube-system"
+    effect: "deny"
+    match:
+      methods: ["tools/call"]
+      tools: ["k8s_*"]
+    when: 'has(mcp.arguments.namespace) && mcp.arguments.namespace == "kube-system"'
+
+  # Allow platform admins full access to GitHub and K8s tools
+  - id: "platform-admin-allow"
+    effect: "allow"
+    match:
+      methods: ["tools/list", "tools/call"]
+      tools: ["github_*", "k8s_*"]
+    when: 'principal.roles.exists(r, r == "platform-admin")'
+
+  # Allow read-only OAuth scope on list/get/read tools
+  - id: "readonly-scope"
+    effect: "allow"
+    match:
+      methods: ["tools/list", "tools/call"]
+      tools: ["*_list*", "*_get*", "*_read*"]
+    when: 'principal.scopes.exists(s, s == "mcp:read")'
+
+  # Allow SPIFFE/SPIRE attested production agents to query internal MCPs
+  - id: "spiffe-prod-agent"
+    effect: "allow"
+    match:
+      methods: ["tools/list", "tools/call"]
+      tools: ["fs_*", "db_query*"]
+    when: 'principal.spiffe_id.startsWith("spiffe://corp.internal/ns/prod/")'

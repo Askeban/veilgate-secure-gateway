@@ -14,6 +14,9 @@ import (
 	"secure-mcp-gateway/internal/auth"
 	"secure-mcp-gateway/internal/config"
 	"secure-mcp-gateway/internal/metrics"
+	"secure-mcp-gateway/internal/policy"
+	"secure-mcp-gateway/internal/scanner"
+	"secure-mcp-gateway/internal/telemetry"
 
 	"github.com/google/uuid"
 )
@@ -213,8 +216,10 @@ func (p *Proxy) HandleStreamableHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request, req JSONRPCReq, principal *auth.Principal, auditRec *audit.AuditRecord) {
+	spanStart := time.Now()
 	var params struct {
-		Name string `json:"name"`
+		Name      string         `json:"name"`
+		Arguments map[string]any `json:"arguments"`
 	}
 	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
 		auditRec.Status = "error_params"
@@ -224,8 +229,36 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 	}
 	auditRec.ToolName = params.Name
 
-	// RBAC / Policy enforcement across all principal roles
-	if !p.allowToolForPrincipal(principal, params.Name) {
+	// Split namespace early so upstream is available to CEL policy & OTLP spans
+	parts := strings.SplitN(params.Name, "_", 2)
+	upstreamID := ""
+	realToolName := ""
+	if len(parts) == 2 {
+		upstreamID = parts[0]
+		realToolName = parts[1]
+	}
+
+	// Tool Pinning (Anti-Rug-Pull) Enforcement
+	if p.pinner != nil {
+		if blocked, reason := p.pinner.IsBlocked(params.Name); blocked {
+			auditRec.Status = "denied_tool_pin_" + reason
+			auditRec.Log()
+			p.recordSpan(spanStart, auditRec, upstreamID, false)
+			p.writeRPCError(w, req.ID, -32006, "Tool pin violation ("+reason+"): "+params.Name)
+			return
+		}
+	}
+
+	// Rich CEL / Policy Enforcement across principal + MCP tool + arguments
+	decision := p.evaluatePolicy(policy.EvalRequest{
+		Principal: principal,
+		Method:    req.Method,
+		Upstream:  upstreamID,
+		Tool:      params.Name,
+		Arguments: params.Arguments,
+	})
+	auditRec.PolicyRuleID = decision.RuleID
+	if !decision.Allow {
 		roleLabel := ""
 		if principal != nil {
 			roleLabel = principal.PrimaryRole()
@@ -233,31 +266,29 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 		metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", roleLabel, "deny").Inc()
 		auditRec.Status = "denied_policy"
 		auditRec.Log()
+		p.recordSpan(spanStart, auditRec, upstreamID, false)
 		p.writeRPCError(w, req.ID, -32001, "Policy denied tool: "+params.Name)
 		return
 	}
 
-	// Input DLP Scan
-	if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
+	// JSON-Aware Input DLP Scan
+	if valid, reason := scanner.ScanJSONArguments(p.scanner, req.Params); !valid {
 		metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
 		auditRec.Status = "security_block_input"
 		auditRec.Log()
+		p.recordSpan(spanStart, auditRec, upstreamID, false)
 		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
 		return
 	}
 
-	// Split namespace: upstreamID_toolName
-	parts := strings.SplitN(params.Name, "_", 2)
 	if len(parts) < 2 {
 		auditRec.Status = "error_namespace"
 		auditRec.Log()
 		p.writeRPCError(w, req.ID, -32602, "Tool name must be namespaced (upstreamID_toolName)")
 		return
 	}
-	upstreamID := parts[0]
-	realToolName := parts[1]
 
-	upstream, ok := p.getUpstream(upstreamID)
+	upstreamCfg, ok := p.getUpstream(upstreamID)
 	if !ok {
 		auditRec.Status = "error_upstream_not_found"
 		auditRec.Log()
@@ -273,11 +304,12 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 	newBody, _ := json.Marshal(req)
 
 	startTime := time.Now()
-	resp, err := p.forwardWithContext(r.Context(), r.Header, upstream, newBody)
+	resp, err := p.forwardWithPrincipal(r.Context(), r.Header, upstreamCfg, newBody, principal, auditRec.SessionID)
 	auditRec.Latency = time.Since(startTime).Milliseconds()
 	if err != nil {
 		auditRec.Status = "error_upstream"
 		auditRec.Log()
+		p.recordSpan(spanStart, auditRec, upstreamID, false)
 		p.writeRPCError(w, req.ID, -32002, "Upstream error: "+err.Error())
 		return
 	}
@@ -287,6 +319,7 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 	if err != nil {
 		auditRec.Status = "error_read_response"
 		auditRec.Log()
+		p.recordSpan(spanStart, auditRec, upstreamID, false)
 		p.writeRPCError(w, req.ID, -32002, "Failed to read upstream response")
 		return
 	}
@@ -299,10 +332,46 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 		auditRec.Status = "success"
 	}
 	auditRec.Log()
+	p.recordSpan(spanStart, auditRec, upstreamID, true)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write([]byte(safeResp))
+}
+
+func (p *Proxy) evaluatePolicy(req policy.EvalRequest) policy.Decision {
+	if eval, ok := p.policy.(policy.Evaluator); ok {
+		return eval.Evaluate(req)
+	}
+	if p.allowToolForPrincipal(req.Principal, req.Tool) {
+		return policy.Decision{Allow: true, RuleID: "legacy_allow"}
+	}
+	return policy.Decision{Allow: false, RuleID: "legacy_deny"}
+}
+
+func (p *Proxy) recordSpan(start time.Time, rec *audit.AuditRecord, upstreamID string, ok bool) {
+	if p.tracer == nil || rec == nil {
+		return
+	}
+	p.tracer.Record(telemetry.Span{
+		TraceID:   rec.TraceID,
+		Name:      "mcp." + rec.Action,
+		StartTime: start,
+		EndTime:   time.Now(),
+		StatusOK:  ok,
+		Attributes: map[string]string{
+			"mcp.method":            rec.Action,
+			"mcp.tool":              rec.ToolName,
+			"mcp.upstream":          upstreamID,
+			"principal.subject":     rec.UserIdentity,
+			"principal.auth_method": rec.AuthMethod,
+			"principal.spiffe_id":   rec.SPIFFEID,
+			"policy.rule_id":        rec.PolicyRuleID,
+			"session.id":            rec.SessionID,
+			"agent.id":              rec.AgentID,
+			"audit.status":          rec.Status,
+		},
+	})
 }
 
 func (p *Proxy) authenticateRequest(r *http.Request) (*auth.Principal, error) {
@@ -395,6 +464,10 @@ func copyPropagatedHeaders(src http.Header, dst http.Header) {
 // forwardWithContext forwards a JSON-RPC payload with context cancellation,
 // transport-aware URL construction, and Taintwall/MCP header propagation.
 func (p *Proxy) forwardWithContext(ctx context.Context, originalHeaders http.Header, u config.UpstreamConfig, body []byte) (*http.Response, error) {
+	return p.forwardWithPrincipal(ctx, originalHeaders, u, body, nil, "")
+}
+
+func (p *Proxy) forwardWithPrincipal(ctx context.Context, originalHeaders http.Header, u config.UpstreamConfig, body []byte, principal *auth.Principal, sessionID string) (*http.Response, error) {
 	targetURL := strings.TrimRight(u.BaseURL, "/")
 	if u.Transport != config.TransportStreamableHTTP {
 		targetURL += "/message"
@@ -408,7 +481,7 @@ func (p *Proxy) forwardWithContext(ctx context.Context, originalHeaders http.Hea
 	upReq.Header.Set("Accept", "application/json, text/event-stream")
 
 	copyPropagatedHeaders(originalHeaders, upReq.Header)
-	p.injectAuth(originalHeaders, upReq, u)
+	p.injectAuthWithPrincipal(ctx, originalHeaders, upReq, u, principal, sessionID)
 
 	client := p.getClient(u.ID)
 	var resp *http.Response
