@@ -1,0 +1,443 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"secure-mcp-gateway/internal/audit"
+	"secure-mcp-gateway/internal/auth"
+	"secure-mcp-gateway/internal/config"
+	"secure-mcp-gateway/internal/metrics"
+
+	"github.com/google/uuid"
+)
+
+const (
+	mcpProtocolVersionDefault = "2025-03-26"
+	mcpSessionHeader          = "Mcp-Session-Id"
+)
+
+// propagatedHeaders lists Taintwall & MCP correlation headers forwarded across hops.
+var propagatedHeaders = []string{
+	"X-Agent-ID",
+	"X-Session-ID",
+	"X-Parent-Session-ID",
+	"traceparent",
+	"Mcp-Session-Id",
+	"MCP-Protocol-Version",
+}
+
+type streamableSession struct {
+	ID        string
+	Principal *auth.Principal
+	CreatedAt time.Time
+}
+
+// HandleStreamableHTTP implements the MCP Streamable HTTP transport (2025-03-26)
+// on a single /mcp endpoint supporting POST (JSON-RPC) and DELETE (session termination).
+func (p *Proxy) HandleStreamableHTTP(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodDelete:
+		sid := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
+		if sid != "" {
+			p.mcpSessions.Delete(sid)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	case http.MethodPost:
+		// Handled below
+	default:
+		w.Header().Set("Allow", "POST, DELETE")
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	// 1. Authenticate caller (Taintwall gw_tok, SPIFFE X.509/JWT-SVID, OIDC JWT, mTLS, API Key)
+	principal, authErr := p.authenticateRequest(r)
+	if authErr != nil && !errors.Is(authErr, auth.ErrNotApplicable) {
+		auth.WriteUnauthorizedChallenge(w, p.authCfg.MCPOAuth, "Unauthorized: "+authErr.Error())
+		return
+	}
+	if principal == nil && p.authCfg.RequireAuth {
+		auth.WriteUnauthorizedChallenge(w, p.authCfg.MCPOAuth, "Unauthorized: credentials required")
+		return
+	}
+
+	// 2. Rate Limit Check
+	rlKey := r.RemoteAddr
+	rlRole := ""
+	if principal != nil {
+		rlKey = principal.Subject
+		rlRole = principal.PrimaryRole()
+	}
+	if !p.allowRequest(rlKey, rlRole) {
+		metrics.RateLimitsExceededTotal.WithLabelValues(rlRole).Inc()
+		metrics.HTTPRequestsTotal.WithLabelValues("POST", "429", "mcp").Inc()
+		w.WriteHeader(http.StatusTooManyRequests)
+		p.writeRPCError(w, nil, -32005, "Rate limit exceeded")
+		return
+	}
+
+	// 3. Read bounded body
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "Failed to read body", http.StatusBadRequest)
+		return
+	}
+
+	var req JSONRPCReq
+	if err := json.Unmarshal(bodyBytes, &req); err != nil {
+		p.writeRPCError(w, nil, -32700, "Parse error")
+		return
+	}
+
+	// 4. Build correlated audit record (Taintwall-compatible fields)
+	requestID := r.Header.Get("X-Request-ID")
+	if requestID == "" {
+		requestID = uuid.New().String()
+	}
+	w.Header().Set("X-Request-ID", requestID)
+
+	sessionID := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get("X-Session-ID"))
+	}
+	if sessionID == "" && principal != nil && principal.SessionID != "" {
+		sessionID = principal.SessionID
+	}
+
+	auditRec := &audit.AuditRecord{
+		Timestamp:    time.Now(),
+		EventID:      uuid.New().String(),
+		RequestID:    requestID,
+		SessionID:    sessionID,
+		AgentID:      strings.TrimSpace(r.Header.Get("X-Agent-ID")),
+		TraceID:      parseTraceparent(r.Header.Get("traceparent")),
+		UserIdentity: r.RemoteAddr,
+		Action:       req.Method,
+		InputHash:    audit.ComputeHash(bodyBytes),
+		Status:       "pending",
+	}
+	if principal != nil {
+		auditRec.UserIdentity = principal.Subject
+		auditRec.AuthMethod = principal.AuthMethod
+		auditRec.SPIFFEID = principal.SPIFFEID
+	}
+
+	// 5. Handle JSON-RPC notifications (no id) -> 202 Accepted
+	if req.ID == nil && strings.HasPrefix(req.Method, "notifications/") {
+		auditRec.Status = "accepted"
+		auditRec.Log()
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	// 6. Handle MCP lifecycle methods
+	switch req.Method {
+	case "initialize":
+		newSID := sessionID
+		if newSID == "" {
+			newSID = uuid.New().String()
+		}
+		p.mcpSessions.Store(newSID, streamableSession{
+			ID:        newSID,
+			Principal: principal,
+			CreatedAt: time.Now(),
+		})
+		protoVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
+		if protoVer == "" {
+			protoVer = mcpProtocolVersionDefault
+		}
+		w.Header().Set(mcpSessionHeader, newSID)
+		w.Header().Set("MCP-Protocol-Version", protoVer)
+		w.Header().Set("Content-Type", "application/json")
+
+		result, _ := json.Marshal(map[string]any{
+			"protocolVersion": protoVer,
+			"capabilities": map[string]any{
+				"tools":     map[string]any{"listChanged": false},
+				"resources": map[string]any{},
+				"prompts":   map[string]any{},
+			},
+			"serverInfo": map[string]any{
+				"name":    "veilgate-secure-gateway",
+				"version": "0.2.0",
+			},
+		})
+		auditRec.SessionID = newSID
+		auditRec.Status = "success"
+		auditRec.Log()
+		_ = json.NewEncoder(w).Encode(JSONRPCResp{
+			JSONRPC: "2.0",
+			Result:  result,
+			ID:      req.ID,
+		})
+		return
+
+	case "ping":
+		w.Header().Set("Content-Type", "application/json")
+		auditRec.Status = "success"
+		auditRec.Log()
+		_ = json.NewEncoder(w).Encode(JSONRPCResp{
+			JSONRPC: "2.0",
+			Result:  json.RawMessage(`{}`),
+			ID:      req.ID,
+		})
+		return
+
+	case "tools/list":
+		resp := p.AggregateToolsForPrincipal(req.ID, principal)
+		auditRec.Status = "success"
+		auditRec.Log()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+		return
+
+	case "tools/call", "call_tool":
+		p.handleStreamableToolCall(w, r, req, principal, auditRec)
+		return
+
+	default:
+		auditRec.Status = "method_not_found"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32601, "Method not supported: "+req.Method)
+		return
+	}
+}
+
+func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request, req JSONRPCReq, principal *auth.Principal, auditRec *audit.AuditRecord) {
+	var params struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
+		auditRec.Status = "error_params"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32602, "Invalid params: missing tool name")
+		return
+	}
+	auditRec.ToolName = params.Name
+
+	// RBAC / Policy enforcement across all principal roles
+	if !p.allowToolForPrincipal(principal, params.Name) {
+		roleLabel := ""
+		if principal != nil {
+			roleLabel = principal.PrimaryRole()
+		}
+		metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", roleLabel, "deny").Inc()
+		auditRec.Status = "denied_policy"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32001, "Policy denied tool: "+params.Name)
+		return
+	}
+
+	// Input DLP Scan
+	if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
+		metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+		auditRec.Status = "security_block_input"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
+		return
+	}
+
+	// Split namespace: upstreamID_toolName
+	parts := strings.SplitN(params.Name, "_", 2)
+	if len(parts) < 2 {
+		auditRec.Status = "error_namespace"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32602, "Tool name must be namespaced (upstreamID_toolName)")
+		return
+	}
+	upstreamID := parts[0]
+	realToolName := parts[1]
+
+	upstream, ok := p.getUpstream(upstreamID)
+	if !ok {
+		auditRec.Status = "error_upstream_not_found"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32004, "Upstream not found: "+upstreamID)
+		return
+	}
+
+	var fullParams map[string]any
+	_ = json.Unmarshal(req.Params, &fullParams)
+	fullParams["name"] = realToolName
+	newParams, _ := json.Marshal(fullParams)
+	req.Params = json.RawMessage(newParams)
+	newBody, _ := json.Marshal(req)
+
+	startTime := time.Now()
+	resp, err := p.forwardWithContext(r.Context(), r.Header, upstream, newBody)
+	auditRec.Latency = time.Since(startTime).Milliseconds()
+	if err != nil {
+		auditRec.Status = "error_upstream"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32002, "Upstream error: "+err.Error())
+		return
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	if err != nil {
+		auditRec.Status = "error_read_response"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32002, "Failed to read upstream response")
+		return
+	}
+
+	safeResp := p.scanner.ScanOutput(string(respBytes))
+	auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
+	if safeResp != string(respBytes) {
+		auditRec.Status = "success_redacted"
+	} else {
+		auditRec.Status = "success"
+	}
+	auditRec.Log()
+
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write([]byte(safeResp))
+}
+
+func (p *Proxy) authenticateRequest(r *http.Request) (*auth.Principal, error) {
+	if p.authChain != nil {
+		return p.authChain.Authenticate(r.Context(), r)
+	}
+	// Legacy fallback when Proxy is constructed without an AuthChain
+	apiKey := strings.TrimSpace(r.Header.Get("X-API-Key"))
+	if apiKey != "" {
+		if role := p.policy.GetRole(apiKey); role != "" {
+			return &auth.Principal{
+				Subject:    "apikey:" + role,
+				AuthMethod: "api_key",
+				Roles:      []string{role},
+			}, nil
+		}
+	}
+	return nil, auth.ErrNotApplicable
+}
+
+func (p *Proxy) allowToolForPrincipal(principal *auth.Principal, tool string) bool {
+	if principal == nil || len(principal.Roles) == 0 {
+		return p.policy.AllowTool("", tool)
+	}
+	for _, role := range principal.Roles {
+		if p.policy.AllowTool(role, tool) {
+			return true
+		}
+	}
+	return false
+}
+
+// AggregateToolsForPrincipal filters aggregated tools across all roles held by principal.
+func (p *Proxy) AggregateToolsForPrincipal(id any, principal *auth.Principal) JSONRPCResp {
+	if principal == nil || len(principal.Roles) <= 1 {
+		role := ""
+		if principal != nil {
+			role = principal.PrimaryRole()
+		}
+		return p.AggregateTools(id, role)
+	}
+
+	// Deduplicate tools allowed by any role in principal.Roles
+	type toolsListResult struct {
+		Tools []cachedTool `json:"tools"`
+	}
+	seen := make(map[string]bool)
+	var combined []cachedTool
+	for _, role := range principal.Roles {
+		resp := p.AggregateTools(id, role)
+		var res toolsListResult
+		if err := json.Unmarshal(resp.Result, &res); err != nil {
+			continue
+		}
+		for _, t := range res.Tools {
+			if !seen[t.Name] {
+				seen[t.Name] = true
+				combined = append(combined, t)
+			}
+		}
+	}
+	b, _ := json.Marshal(toolsListResult{Tools: combined})
+	return JSONRPCResp{
+		JSONRPC: "2.0",
+		Result:  json.RawMessage(b),
+		ID:      id,
+	}
+}
+
+func parseTraceparent(header string) string {
+	parts := strings.Split(strings.TrimSpace(header), "-")
+	if len(parts) == 4 && len(parts[1]) == 32 {
+		return strings.ToLower(parts[1])
+	}
+	return ""
+}
+
+// copyPropagatedHeaders forwards Taintwall & MCP correlation headers to upstream requests.
+func copyPropagatedHeaders(src http.Header, dst http.Header) {
+	if src == nil || dst == nil {
+		return
+	}
+	for _, h := range propagatedHeaders {
+		if v := strings.TrimSpace(src.Get(h)); v != "" {
+			dst.Set(h, v)
+		}
+	}
+}
+
+// forwardWithContext forwards a JSON-RPC payload with context cancellation,
+// transport-aware URL construction, and Taintwall/MCP header propagation.
+func (p *Proxy) forwardWithContext(ctx context.Context, originalHeaders http.Header, u config.UpstreamConfig, body []byte) (*http.Response, error) {
+	targetURL := strings.TrimRight(u.BaseURL, "/")
+	if u.Transport != config.TransportStreamableHTTP {
+		targetURL += "/message"
+	}
+
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	upReq.Header.Set("Content-Type", "application/json")
+	upReq.Header.Set("Accept", "application/json, text/event-stream")
+
+	copyPropagatedHeaders(originalHeaders, upReq.Header)
+	p.injectAuth(originalHeaders, upReq, u)
+
+	client := p.getClient(u.ID)
+	var resp *http.Response
+	cb, ok := p.getBreaker(u.ID)
+	if !ok {
+		return client.Do(upReq)
+	}
+
+	_, cbErr := cb.Execute(func() (interface{}, error) {
+		var err error
+		resp, err = client.Do(upReq)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 500 {
+			return nil, fmt.Errorf("upstream 5xx: %d", resp.StatusCode)
+		}
+		return nil, nil
+	})
+
+	if cbErr != nil {
+		if strings.Contains(cbErr.Error(), "circuit breaker is open") {
+			metrics.CircuitBreakerTripsTotal.WithLabelValues(u.ID).Inc()
+		}
+		if resp != nil {
+			return resp, nil
+		}
+		return nil, cbErr
+	}
+
+	return resp, nil
+}

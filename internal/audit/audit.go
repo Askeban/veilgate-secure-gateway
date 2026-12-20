@@ -15,7 +15,12 @@ type AuditRecord struct {
 	Timestamp    time.Time `json:"timestamp"`
 	EventID      string    `json:"event_id"`
 	RequestID    string    `json:"request_id,omitempty"`
+	SessionID    string    `json:"session_id,omitempty"`
+	AgentID      string    `json:"agent_id,omitempty"`
+	TraceID      string    `json:"trace_id,omitempty"`
 	UserIdentity string    `json:"user_identity"`
+	AuthMethod   string    `json:"auth_method,omitempty"`
+	SPIFFEID     string    `json:"spiffe_id,omitempty"`
 	Action       string    `json:"action"`
 	ToolName     string    `json:"tool_name,omitempty"`
 	InputHash    string    `json:"input_hash"`

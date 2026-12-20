@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"log/slog"
+	"secure-mcp-gateway/internal/auth"
 	"secure-mcp-gateway/internal/cache"
 	"secure-mcp-gateway/internal/config"
 	"secure-mcp-gateway/internal/identity"
@@ -30,6 +31,11 @@ type Server struct {
 func NewServer(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector, redisClient *cache.Client) *Server {
 	mux := http.NewServeMux()
 	p := proxy.NewProxy(cfg, pol, sc, redisClient)
+	if authChain, err := auth.BuildChain(cfg.Auth, pol); err != nil {
+		slog.Error("Failed to initialize auth chain, falling back to legacy API key auth", "err", err)
+	} else {
+		p.SetAuthenticator(authChain)
+	}
 	s := &Server{
 		cfg:    cfg,
 		router: mux,
@@ -55,7 +61,19 @@ func (s *Server) routes() {
 	// Metrics endpoint for Prometheus scraper
 	s.router.Handle("GET /metrics", promhttp.Handler())
 
-	// Register MCP Proxy Route
+	// MCP OAuth 2.1 Protected Resource Metadata (RFC 9728)
+	if s.cfg.Auth.MCPOAuth.Enabled {
+		slog.Info("Enabling MCP OAuth 2.1 Protected Resource Metadata", "resource", s.cfg.Auth.MCPOAuth.ResourceURL)
+		s.router.HandleFunc("GET /.well-known/oauth-protected-resource", auth.NewPRMHandler(s.cfg.Auth.MCPOAuth))
+	}
+
+	// MCP Streamable HTTP (2025-03-26) single endpoint
+	if s.cfg.Server.StreamableHTTPEnabled {
+		slog.Info("Enabling MCP Streamable HTTP endpoint", "path", "/mcp")
+		s.router.HandleFunc("/mcp", s.proxy.HandleStreamableHTTP)
+	}
+
+	// Direct per-upstream MCP Proxy Route (/mcp/{upstreamID})
 	s.router.HandleFunc("/mcp/", s.proxy.HandleRequest)
 
 	// Register SSE Routes if enabled

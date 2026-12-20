@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"secure-mcp-gateway/internal/audit"
+	"secure-mcp-gateway/internal/auth"
 	"secure-mcp-gateway/internal/cache"
 	"secure-mcp-gateway/internal/config"
 	"secure-mcp-gateway/internal/identity"
@@ -33,10 +34,13 @@ type Proxy struct {
 	client    *http.Client            // Default client
 	clients   map[string]*http.Client // Custom clients per upstream
 	upstreams map[string]config.UpstreamConfig
-	policy    policy.Engine
-	scanner   scanner.StreamInspector // Upgrade interface
-	redis     *cache.Client           // Distributed cache
-	sessions  sync.Map                // map[string]SessionState (SSE session ID -> state)
+	policy      policy.Engine
+	scanner     scanner.StreamInspector // Upgrade interface
+	redis       *cache.Client           // Distributed cache
+	authChain   auth.Authenticator      // Optional enterprise/SPIFFE/Taintwall auth chain
+	authCfg     config.AuthConfig
+	sessions    sync.Map                // map[string]SessionState (SSE session ID -> state)
+	mcpSessions sync.Map                // map[string]streamableSession (Streamable HTTP Mcp-Session-Id -> state)
 
 	breakers       map[string]*gobreaker.CircuitBreaker
 	limiters       sync.Map // map[string]*rate.Limiter (API Key -> Limiter)
@@ -113,9 +117,15 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 		scanner:      sc,
 		breakers:     breakers,
 		redis:        redisClient,
+		authCfg:      cfg.Auth,
 		rateLimitCfg: cfg.Server.RateLimit,
 		toolCacheTTL: 5 * time.Minute,
 	}
+}
+
+// SetAuthenticator configures the inbound Authenticator chain (OIDC/JWT, SPIFFE, Taintwall gw_tok, mTLS, API key).
+func (p *Proxy) SetAuthenticator(a auth.Authenticator) {
+	p.authChain = a
 }
 
 // ReloadConfig updates proxy internals when config changes (hot-reload)
@@ -445,7 +455,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	// We can use a custom writer, but Proxying via p.forward returns *http.Response
 	// so we can just read that body.
 	startTime := time.Now()
-	upstreamResp, err := p.forward(r.Header, upstream, bodyBytes)
+	upstreamResp, err := p.forwardWithContext(r.Context(), r.Header, upstream, bodyBytes)
 	auditRec.Latency = time.Since(startTime).Milliseconds()
 
 	if err != nil {
@@ -516,56 +526,7 @@ func splitTool(method string) (string, string) {
 }
 
 func (p *Proxy) forward(originalHeaders http.Header, u config.UpstreamConfig, body []byte) (*http.Response, error) {
-	// Construct Upstream URL
-	// If base_url ends with /, trim it.
-	targetURL := strings.TrimRight(u.BaseURL, "/") + "/message" // Using /message as standard per Adapter
-
-	upReq, err := http.NewRequest("POST", targetURL, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	upReq.Header.Set("Content-Type", "application/json")
-
-	// Inject Credentials
-	p.injectAuth(originalHeaders, upReq, u)
-
-	// Select client
-	client := p.getClient(u.ID)
-
-	// Execute via Circuit Breaker
-	var resp *http.Response
-	cb, ok := p.getBreaker(u.ID)
-	if !ok {
-		// Fallback if no breaker found (shouldn't happen given constructor)
-		return client.Do(upReq)
-	}
-
-	_, cbErr := cb.Execute(func() (interface{}, error) {
-		var err error
-		resp, err = client.Do(upReq)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode >= 500 {
-			// Count 5xx as failures for CB
-			return nil, fmt.Errorf("upstream 5xx: %d", resp.StatusCode)
-		}
-		return nil, nil
-	})
-
-	if cbErr != nil {
-		if strings.Contains(cbErr.Error(), "circuit breaker is open") {
-			metrics.CircuitBreakerTripsTotal.WithLabelValues(u.ID).Inc()
-		}
-		// If we got a response (e.g. 500), we want to return it despite the CB error
-		if resp != nil {
-			return resp, nil
-		}
-		// Otherwise (network error or CB open), return the error
-		return nil, cbErr
-	}
-
-	return resp, nil
+	return p.forwardWithContext(context.Background(), originalHeaders, u, body)
 }
 
 func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u config.UpstreamConfig) {
