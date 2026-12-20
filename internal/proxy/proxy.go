@@ -26,7 +26,10 @@ import (
 	"golang.org/x/time/rate"
 )
 
+const maxBodyBytes = 10 * 1024 * 1024 // 10 MiB
+
 type Proxy struct {
+	mu        sync.RWMutex
 	client    *http.Client            // Default client
 	clients   map[string]*http.Client // Custom clients per upstream
 	upstreams map[string]config.UpstreamConfig
@@ -56,6 +59,7 @@ type cachedTool struct {
 type SessionState struct {
 	Chan    chan []byte
 	Headers http.Header
+	Done    chan struct{}
 }
 
 func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector, redisClient *cache.Client) *Proxy {
@@ -116,23 +120,101 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 
 // ReloadConfig updates proxy internals when config changes (hot-reload)
 func (p *Proxy) ReloadConfig(cfg *config.Config) {
-	// Update upstreams
-	newUpstreams := make(map[string]config.UpstreamConfig)
+	newUpstreams := make(map[string]config.UpstreamConfig, len(cfg.Upstreams))
+	newClients := make(map[string]*http.Client, len(cfg.Upstreams))
+	newBreakers := make(map[string]*gobreaker.CircuitBreaker, len(cfg.Upstreams))
+
 	for _, u := range cfg.Upstreams {
 		newUpstreams[u.ID] = u
+		if u.ClientCertFile != "" || u.CAFile != "" {
+			tlsConfig, err := identity.LoadClientTLSConfig(u.ClientCertFile, u.ClientKeyFile, u.CAFile)
+			if err != nil {
+				slog.Error("Failed to load mTLS for upstream on reload", "upstream", u.ID, "err", err)
+				newClients[u.ID] = p.client
+			} else {
+				newClients[u.ID] = &http.Client{
+					Timeout: 30 * time.Second,
+					Transport: &http.Transport{
+						TLSClientConfig: tlsConfig,
+					},
+				}
+			}
+		} else {
+			newClients[u.ID] = p.client
+		}
+
+		newBreakers[u.ID] = gobreaker.NewCircuitBreaker(gobreaker.Settings{
+			Name:        u.ID,
+			MaxRequests: 1,
+			Interval:    60 * time.Second,
+			Timeout:     30 * time.Second,
+			ReadyToTrip: func(counts gobreaker.Counts) bool {
+				failureRatio := float64(counts.TotalFailures) / float64(counts.Requests)
+				return counts.Requests >= 5 && failureRatio >= 0.5
+			},
+		})
 	}
+
+	p.mu.Lock()
 	p.upstreams = newUpstreams
+	p.clients = newClients
+	p.breakers = newBreakers
 	p.rateLimitCfg = cfg.Server.RateLimit
-	// Clear limiters so they pick up new config
-	p.limiters = sync.Map{}
+	p.mu.Unlock()
+
+	// Clear limiters safely without copying sync.Map
+	p.limiters.Range(func(key, _ any) bool {
+		p.limiters.Delete(key)
+		return true
+	})
 	slog.Info("Proxy config reloaded", "upstreams", len(newUpstreams))
 }
 
-func (p *Proxy) getLimiter(apiKey string, role string) *rate.Limiter {
-	rps := p.rateLimitCfg.DefaultRPS
-	burst := p.rateLimitCfg.DefaultBurst
+func (p *Proxy) getUpstream(id string) (config.UpstreamConfig, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	u, ok := p.upstreams[id]
+	return u, ok
+}
 
-	if override, ok := p.rateLimitCfg.RoleOverrides[role]; ok {
+func (p *Proxy) snapshotUpstreams() map[string]config.UpstreamConfig {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	cp := make(map[string]config.UpstreamConfig, len(p.upstreams))
+	for k, v := range p.upstreams {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (p *Proxy) getClient(id string) *http.Client {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if c, ok := p.clients[id]; ok {
+		return c
+	}
+	return p.client
+}
+
+func (p *Proxy) getBreaker(id string) (*gobreaker.CircuitBreaker, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	cb, ok := p.breakers[id]
+	return cb, ok
+}
+
+func (p *Proxy) getRateLimitCfg() config.RateLimitConfig {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.rateLimitCfg
+}
+
+func (p *Proxy) getLimiter(apiKey string, role string) *rate.Limiter {
+	rlCfg := p.getRateLimitCfg()
+	rps := rlCfg.DefaultRPS
+	burst := rlCfg.DefaultBurst
+
+	if override, ok := rlCfg.RoleOverrides[role]; ok {
 		rps = override.RPS
 		burst = override.Burst
 	}
@@ -149,8 +231,9 @@ func (p *Proxy) getLimiter(apiKey string, role string) *rate.Limiter {
 
 // allowRequest determines if an API key is allowed to make a request based on limits.
 func (p *Proxy) allowRequest(apiKey string, role string) bool {
-	rps := p.rateLimitCfg.DefaultRPS
-	if override, ok := p.rateLimitCfg.RoleOverrides[role]; ok {
+	rlCfg := p.getRateLimitCfg()
+	rps := rlCfg.DefaultRPS
+	if override, ok := rlCfg.RoleOverrides[role]; ok {
 		rps = override.RPS
 	}
 
@@ -191,12 +274,9 @@ func (p *Proxy) StartHealthChecks(interval time.Duration) {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for range ticker.C {
-			for id, u := range p.upstreams {
+			for id, u := range p.snapshotUpstreams() {
 				healthURL := strings.TrimRight(u.BaseURL, "/") + "/healthz"
-				client := p.client
-				if c, ok := p.clients[id]; ok {
-					client = c
-				}
+				client := p.getClient(id)
 				resp, err := client.Get(healthURL)
 				healthy := err == nil && resp != nil && resp.StatusCode == http.StatusOK
 				if resp != nil {
@@ -242,7 +322,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	upstreamID := parts[0]
 
-	upstream, ok := p.upstreams[upstreamID]
+	upstream, ok := p.getUpstream(upstreamID)
 	if !ok {
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "404", upstreamID).Inc()
 		p.writeRPCError(w, nil, -32004, "Upstream server not found")
@@ -253,7 +333,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		metrics.HTTPRequestDuration.WithLabelValues("POST", upstreamID).Observe(time.Since(start).Seconds())
 	}(time.Now())
 
-	// 2. Read Body
+	// 2. Read Body (bounded to prevent OOM DoS)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	bodyBytes, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Failed to read body", http.StatusBadRequest)
@@ -376,8 +457,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstreamResp.Body.Close()
 
-	// Read Response Body for Hashing
-	respBodyBytes, readErr := io.ReadAll(upstreamResp.Body)
+	// Read Response Body for Hashing (bounded)
+	respBodyBytes, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, maxBodyBytes))
 	if readErr != nil {
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "500", upstreamID).Inc()
 		auditRec.Status = "error_read_response"
@@ -449,14 +530,11 @@ func (p *Proxy) forward(originalHeaders http.Header, u config.UpstreamConfig, bo
 	p.injectAuth(originalHeaders, upReq, u)
 
 	// Select client
-	client := p.client
-	if c, ok := p.clients[u.ID]; ok {
-		client = c
-	}
+	client := p.getClient(u.ID)
 
 	// Execute via Circuit Breaker
 	var resp *http.Response
-	cb, ok := p.breakers[u.ID]
+	cb, ok := p.getBreaker(u.ID)
 	if !ok {
 		// Fallback if no breaker found (shouldn't happen given constructor)
 		return client.Do(upReq)
@@ -533,15 +611,23 @@ func (p *Proxy) HandleSSEConn(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("Access-Control-Allow-Origin", "*")
+	if origin := r.Header.Get("Origin"); origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Vary", "Origin")
+	}
 
 	sessionID := uuid.New().String()
 	msgChan := make(chan []byte, 100)
+	doneChan := make(chan struct{})
 	p.sessions.Store(sessionID, SessionState{
 		Chan:    msgChan,
 		Headers: r.Header.Clone(), // Capture headers for AuthTypeForward
+		Done:    doneChan,
 	})
-	defer p.sessions.Delete(sessionID)
+	defer func() {
+		close(doneChan)
+		p.sessions.Delete(sessionID)
+	}()
 
 	// Send Endpoint Event
 	// The client will use this endpoint to send POST messages
@@ -592,14 +678,27 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionState := v.(SessionState)
-	msgChan := sessionState.Chan
 	originalHeaders := sessionState.Headers
 
+	// Fall back to API key captured on the SSE stream if not repeated on POST /message
+	if apiKey == "" && originalHeaders != nil {
+		apiKey = originalHeaders.Get("X-API-Key")
+		role = p.policy.GetRole(apiKey)
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "Failed to read body", http.StatusBadRequest)
 		return
 	}
+
+	// Capture request metadata before returning 202 Accepted (never access r in goroutine)
+	remoteAddr := r.RemoteAddr
+	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+		remoteAddr = r.TLS.PeerCertificates[0].Subject.CommonName
+	}
+	reqRole := role
 
 	// 202 Accepted - processing async
 	w.WriteHeader(http.StatusAccepted)
@@ -610,7 +709,7 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		auditRec := &audit.AuditRecord{
 			Timestamp:    time.Now(),
 			EventID:      uuid.New().String(),
-			UserIdentity: r.RemoteAddr,
+			UserIdentity: remoteAddr,
 			Action:       "sse_request",
 			InputHash:    audit.ComputeHash(body),
 			Status:       "pending",
@@ -620,7 +719,7 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(body, &req); err != nil {
 			auditRec.Status = "error_json"
 			auditRec.Log()
-			p.sendError(msgChan, nil, -32700, "Parse error")
+			p.sendSessionError(sessionState, nil, -32700, "Parse error")
 			return
 		}
 
@@ -630,16 +729,13 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			auditRec.Status = "success"
 			auditRec.Log()
 
-			apiKey := r.Header.Get("X-API-Key")
-			role := p.policy.GetRole(apiKey)
-
-			resp := p.AggregateTools(req.ID, role)
+			resp := p.AggregateTools(req.ID, reqRole)
 			b, _ := json.Marshal(resp)
-			msgChan <- b
+			p.sendToSession(sessionState, b)
 			return
 		}
 
-		// 2. Handle tools/call (Routing)
+		// 2. Handle tools/call (Routing + RBAC + Input/Output DLP)
 		if req.Method == "tools/call" || req.Method == "call_tool" {
 			auditRec.Action = "tools/call"
 			var params struct {
@@ -648,32 +744,50 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal(req.Params, &params); err != nil {
 				auditRec.Status = "error_params"
 				auditRec.Log()
-				p.sendError(msgChan, req.ID, -32602, "Invalid params")
+				p.sendSessionError(sessionState, req.ID, -32602, "Invalid params")
 				return
 			}
 			auditRec.ToolName = params.Name
+
+			// RBAC / Policy Enforcement (prevents unauthenticated SSE tool bypass)
+			if !p.policy.AllowTool(reqRole, params.Name) {
+				metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", reqRole, "deny").Inc()
+				auditRec.Status = "denied_policy"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32001, "Policy denied tool: "+params.Name)
+				return
+			}
+			metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", reqRole, "allow").Inc()
+
+			// Input DLP Scan
+			if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
+				metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+				auditRec.Status = "security_block_input"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32003, "Security Block: "+reason)
+				return
+			}
 
 			// Split upstream_tool
 			parts := strings.SplitN(params.Name, "_", 2)
 			if len(parts) < 2 {
 				auditRec.Status = "error_namespace"
 				auditRec.Log()
-				// Fallback: try to find upstream that has this tool? Too slow.
-				// Fail if not namespaced
-				p.sendError(msgChan, req.ID, -32602, "Tool name must be namespaced (upstreamID_toolName)")
+				p.sendSessionError(sessionState, req.ID, -32602, "Tool name must be namespaced (upstreamID_toolName)")
 				return
 			}
 			upstreamID := parts[0]
 			realToolName := parts[1]
 
-			upstream, ok := p.upstreams[upstreamID]
+			upstream, ok := p.getUpstream(upstreamID)
 			if !ok {
-				p.sendError(msgChan, req.ID, -32004, "Upstream not found: "+upstreamID)
+				auditRec.Status = "error_upstream_not_found"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32004, "Upstream not found: "+upstreamID)
 				return
 			}
 
 			// Rewrite request Params to use real tool name
-			// This is tricky with raw JSON. We need to decode, modify, encode.
 			var fullParams map[string]interface{}
 			_ = json.Unmarshal(req.Params, &fullParams) // already checked valid json above
 			fullParams["name"] = realToolName
@@ -683,33 +797,53 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			newBody, _ := json.Marshal(req)
 
 			// Forward using the original SSE connection headers
+			startTime := time.Now()
 			resp, err := p.forward(originalHeaders, upstream, newBody)
+			auditRec.Latency = time.Since(startTime).Milliseconds()
 			if err != nil {
-				p.sendError(msgChan, req.ID, -32002, "Upstream error: "+err.Error())
+				auditRec.Status = "error_upstream"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32002, "Upstream error: "+err.Error())
 				return
 			}
 			defer resp.Body.Close()
 
-			respBytes, _ := io.ReadAll(resp.Body)
+			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 			// DLP: Scan output before sending to client
 			safeResp := p.scanner.ScanOutput(string(respBytes))
-			msgChan <- []byte(safeResp)
+			auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
+			if safeResp != string(respBytes) {
+				auditRec.Status = "success_redacted"
+			} else {
+				auditRec.Status = "success"
+			}
+			auditRec.Log()
+			p.sendToSession(sessionState, []byte(safeResp))
 			return
 		}
 
 		// Default: Unknown or unsupported method in Aggregation mode
-		p.sendError(msgChan, req.ID, -32601, "Method not supported in aggregated mode: "+req.Method)
+		p.sendSessionError(sessionState, req.ID, -32601, "Method not supported in aggregated mode: "+req.Method)
 	}()
 }
 
-func (p *Proxy) sendError(ch chan []byte, id any, code int, msg string) {
+func (p *Proxy) sendToSession(state SessionState, payload []byte) {
+	select {
+	case state.Chan <- payload:
+	case <-state.Done:
+	default:
+		slog.Warn("SSE session buffer full, dropping message")
+	}
+}
+
+func (p *Proxy) sendSessionError(state SessionState, id any, code int, msg string) {
 	resp := JSONRPCResp{
 		JSONRPC: "2.0",
 		Error:   &RPCError{Code: code, Message: msg},
 		ID:      id,
 	}
 	b, _ := json.Marshal(resp)
-	ch <- b
+	p.sendToSession(state, b)
 }
 
 // DrainSSESessions gracefully notifies all SSE clients before shutdown
@@ -779,7 +913,7 @@ func (p *Proxy) AggregateTools(id any, role string) JSONRPCResp {
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 
-		for _, u := range p.upstreams {
+		for _, u := range p.snapshotUpstreams() {
 			wg.Add(1)
 			go func(u config.UpstreamConfig) {
 				defer wg.Done()
@@ -799,7 +933,7 @@ func (p *Proxy) AggregateTools(id any, role string) JSONRPCResp {
 				}
 				defer resp.Body.Close()
 
-				b, _ := io.ReadAll(resp.Body)
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
 				var r ToolsListResp
 				if err := json.Unmarshal(b, &r); err == nil && r.Error == nil {
 					mu.Lock()

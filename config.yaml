@@ -3,33 +3,35 @@ server:
   mtls: false
   sse_enabled: true
   aggregation_enabled: true
-  
+
   # Policy Engine: "local" (policy.json) or "opa" (Remote OPA)
-  policy_type: "opa"
+  policy_type: "local"
+  policy_path: "policy.json"
   opa:
-    server_url: "http://opa:8181/v1/data/mcp/authz/allow"
+    server_url: "http://opa:8181/v1/data/mcp/authz"
 
   # DLP Rules (configurable patterns for input blocking and output redaction)
   dlp_rules_path: "dlp_rules.json"
 
-  # Audit Log (in addition to stdout)
+  # Audit Log (in addition to stdout; set e.g. "/var/log/mcp-audit.jsonl" in production)
   audit:
-    file_path: "/var/log/mcp-audit.jsonl"
+    file_path: ""
 
   rate_limit:
     default_rps: 10
     default_burst: 20
 
   redis:
-    enabled: true
+    enabled: false
     addr: "localhost:6379"
     db: 0
     password: ""
 
 log:
-  level: "debug"
+  level: "info"
   format: "json"
 
+upstreams:
   # Example: Unauthenticated local adapter
   - id: "fs-1"
     base_url: "http://fs-adapter-1:9090"

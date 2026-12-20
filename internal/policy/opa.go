@@ -58,12 +58,27 @@ func (p *OPAPolicy) query(input OPAInput) OPAResult {
 		return OPAResult{Allow: false}
 	}
 
-	var out OPAResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	var raw struct {
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		slog.Warn("OPA response decode failed, fail-closed", "err", err)
 		return OPAResult{Allow: false}
 	}
-	return out.Result
+
+	// Support both package-level object responses ({"result":{"allow":true,"role":"admin"}})
+	// and rule-level boolean responses ({"result":true}).
+	var boolResult bool
+	if err := json.Unmarshal(raw.Result, &boolResult); err == nil {
+		return OPAResult{Allow: boolResult}
+	}
+
+	var objResult OPAResult
+	if err := json.Unmarshal(raw.Result, &objResult); err != nil {
+		slog.Warn("OPA result decode failed, fail-closed", "err", err)
+		return OPAResult{Allow: false}
+	}
+	return objResult
 }
 
 func (p *OPAPolicy) AllowTool(role, tool string) bool {

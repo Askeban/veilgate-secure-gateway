@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,11 +18,54 @@ import (
 	"secure-mcp-gateway/internal/scanner"
 )
 
+type syncRecorder struct {
+	mu  sync.Mutex
+	rec *httptest.ResponseRecorder
+}
+
+func newSyncRecorder() *syncRecorder {
+	return &syncRecorder{rec: httptest.NewRecorder()}
+}
+
+func (s *syncRecorder) Header() http.Header {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rec.Header()
+}
+
+func (s *syncRecorder) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rec.Write(b)
+}
+
+func (s *syncRecorder) WriteHeader(code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rec.WriteHeader(code)
+}
+
+func (s *syncRecorder) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rec.Flush()
+}
+
+func (s *syncRecorder) BodyString() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rec.Body.String()
+}
+
 func TestE2E_AdvancedProtocols(t *testing.T) {
 	// 1. Setup Mock Upstream (To verify Payload Rewriting)
+	var payloadMu sync.Mutex
 	var capturedPayload []byte
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedPayload, _ = io.ReadAll(r.Body)
+		body, _ := io.ReadAll(r.Body)
+		payloadMu.Lock()
+		capturedPayload = body
+		payloadMu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte(`{"jsonrpc":"2.0","result":"ok","id":1}`))
 	}))
@@ -103,7 +147,10 @@ done
 				Name string `json:"name"`
 			} `json:"params"`
 		}
-		json.Unmarshal(capturedPayload, &parsedPayload)
+		payloadMu.Lock()
+		payloadCopy := append([]byte(nil), capturedPayload...)
+		payloadMu.Unlock()
+		json.Unmarshal(payloadCopy, &parsedPayload)
 
 		if parsedPayload.Params.Name != "createTicket" {
 			t.Errorf("Expected Payload translator to strip 'jira_' prefix leaving 'createTicket', but got: %s", parsedPayload.Params.Name)
@@ -132,7 +179,7 @@ done
 		// 1. Connect to SSE
 		rConn := httptest.NewRequest("GET", "/sse", nil)
 		rConn.Header.Set("X-API-Key", "sk-admin")
-		wConn := httptest.NewRecorder()
+		wConn := newSyncRecorder()
 
 		// Run SSE handle in background since it blocks keeping connection open
 		ctx, cancel := context.WithCancel(context.Background())
@@ -142,7 +189,7 @@ done
 		time.Sleep(100 * time.Millisecond) // Let stream establish
 
 		// 2. Extract Session ID from 'endpoint' event
-		streamOutput := wConn.Body.String()
+		streamOutput := wConn.BodyString()
 		if !strings.Contains(streamOutput, "event: endpoint") {
 			t.Fatalf("Failed to receive SSE endpoint event")
 		}
@@ -170,7 +217,7 @@ done
 		cancel()                           // Disconnect SSE stream
 
 		// Check the stream output again to see if it received the message result
-		finalOutput := wConn.Body.String()
+		finalOutput := wConn.BodyString()
 		if !strings.Contains(finalOutput, "event: message") || !strings.Contains(finalOutput, `"id":1`) {
 			t.Errorf("Expected SSE stream to receive async JSON-RPC result with echoed ID, got: %s", finalOutput)
 		}

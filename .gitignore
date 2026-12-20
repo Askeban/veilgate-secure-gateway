@@ -1,6 +1,6 @@
-# Binaries
-gateway
-adapter
+# Binaries (root-level only so cmd/gateway and cmd/adapter are not ignored)
+/gateway
+/adapter
 
 # Certificates
 certs/

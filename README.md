@@ -1,132 +1,111 @@
-# Secure MCP Gateway - Walkthrough
+# Veilgate Secure MCP Gateway
+
+A lightweight, open-source Go reverse proxy and security gateway for **Model Context Protocol (MCP)** servers.
+
+## Features
+- **RBAC & Policy Enforcement:** Local JSON (`policy.json`) or remote **Open Policy Agent (OPA)** authorization for both HTTP (`/mcp/{upstream}`) and SSE (`/sse` + `/message`) transports.
+- **Input & Output DLP:** Configurable input keyword blocking and output regex redaction (`dlp_rules.json`) for leaked API keys/tokens.
+- **Credential Injection & mTLS:** Injects upstream Bearer tokens or API keys from environment variables (`${VAR}`), supports client header pass-through (`forward`), and optional mutual TLS.
+- **Resilience & Observability:** Per-upstream circuit breakers (`gobreaker`), per-role rate limiting (in-memory or Redis), SSE tool aggregation with caching, structured JSON audit logs, and Prometheus `/metrics`.
+- **Stdio-to-HTTP Adapter:** Includes `cmd/adapter` to bridge local stdio MCP servers onto HTTP.
 
 ## Prerequisites
-*   Go 1.22+
-*   The original demo `mcp-mock` running (optional, but good for end-to-end test).
+- Go 1.24+
+- Docker (optional, for `deploy/docker-compose.yaml`)
 
-## 1. Start the Upstream Mock (Optional)
-In the parent directory (`/Users/Sauransh.Singh/Downloads/mcp-vpn-poc-docker-mtls-fixed`), run:
+## Quick Start
+
+### 1. Run the Gateway
 ```bash
-docker compose up mcp-mock
-```
-This starts a mock MCP server at `http://localhost:9090`.
-
-## 2. Configure the Gateway
-The `config.yaml` is pre-configured to point to this mock:
-```yaml
-upstreams:
-  - id: "demo-mcp"
-    base_url: "http://localhost:9090"
-    auth_type: "none"
+go run ./cmd/gateway --config config.yaml
 ```
 
-## 3. Run the Gateway
-From the `secure-mcp-gateway` directory:
-```bash
-go run cmd/gateway/main.go --config config.yaml
-```
 You should see:
 ```text
-INFO Starting Secure MCP Gateway addr=:8080
+INFO Starting Veilgate Secure MCP Gateway addr=:8080 policy_type=local
 INFO Server listening addr=:8080
 ```
 
-## 4. Test Verification
-### Health Check
+### 2. Health Check & Metrics
 ```bash
 curl http://localhost:8080/healthz
-# Output: OK
+curl http://localhost:8080/metrics
 ```
 
-### MC Protocol Request (Proxy)
-Note: We are using `X-API-Key: secret-admin-key` which maps to `admin` role (allowed tools: `demo-tool`, `echo`).
+### 3. Test a Proxied MCP Request
+Using `X-API-Key: secret-admin-key` (mapped to `admin` in `policy.json`):
 
 ```bash
-curl -X POST http://localhost:8080/mcp/demo-mcp \
+curl -X POST http://localhost:8080/mcp/fs-1 \
+  -H "Content-Type: application/json" \
   -H "X-API-Key: secret-admin-key" \
   -d '{
     "jsonrpc": "2.0",
     "method": "echo.call",
-    "params": {"message": "Hello sk-12345"},
+    "params": {"message": "Hello sk-1234567890abcdef"},
     "id": 1
   }'
 ```
 
-**Expected Result (with DLP Redaction):**
-The output should contain `Hello sk-[REDACTED]`.
-*Note: This now uses a Streaming DLP scanner, meaning it handles large responses without holding them entirely in memory.*
+- **Output DLP:** Secrets matching `dlp_rules.json` (e.g., `sk-...`, `AKIA...`, `ghp_...`) are redacted to `[REDACTED]`.
+- **Input DLP:** Requests containing blocked patterns (e.g., `rm -rf`) return JSON-RPC error `-32003` (`Security Block`).
 
+## Upstream Authentication Modes
+Configure per-upstream auth in `config.yaml`:
 
-
-## 5. Security Tests
-Try using a blocked keyword:
-```bash
-curl -X POST http://localhost:8080/mcp/demo-mcp \
-  -H "X-API-Key: secret-admin-key" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "echo.call",
-    "params": {"message": "rm -rf /"},
-    "id": 1
-  }'
-```
-**Expected Result:**
-HTTP 200 (JSON-RPC Error) with message `Security Block: blocked keyword: rm -rf`.
-
-## 6. Dynamic Authentication (Header Injection)
-To route to real-world cloud MCP servers (e.g., GitHub, Netskope) without exposing service credentials to the AI Agent, configure injection rules in `config.yaml`.
-**Example (Injecting a Bearer Token via Service Account):**
 ```yaml
 upstreams:
+  # Service-account Bearer token expanded from environment
   - id: "github-remote"
     base_url: "https://api.githubcopilot.com/mcp"
     auth_type: "bearer"
     auth:
-      token: "${GITHUB_SERVICE_PAT}" # Secret expanded from gateway's OS env vars
-```
+      token: "${GITHUB_SERVICE_PAT}"
 
-**Example (Agent Pass-Through Authentication):**
-```yaml
-upstreams:
-  - id: "github-user"
+  # Pass through the agent's own Authorization header
+  - id: "github-user-context"
     base_url: "https://api.githubcopilot.com/mcp"
     auth_type: "forward"
     auth:
-      header: "Authorization" # Forwards the Authorization header provided by the Agent
+      header: "Authorization"
 ```
 
-## 7. Configuring mTLS (Real Server Mode)
-To use mTLS, update `config.yaml`:
+## Configuring mTLS
 ```yaml
 server:
   addr: ":8443"
   mtls: true
   cert_file: "/path/to/server.pem"
   key_file: "/path/to/server.key"
-  ca_file: "/path/to/ca.pem" # For verifying clients (Agents)
+  ca_file: "/path/to/ca.pem"
 
 upstreams:
   - id: "secure-mcp"
     base_url: "https://secure-mcp-server:9443"
     client_cert_file: "/path/to/client.pem"
     client_key_file: "/path/to/client.key"
-    ca_file: "/path/to/upstream-ca.pem" # For verifying the upstream server
-    ca_file: "/path/to/upstream-ca.pem" # For verifying the upstream server
+    ca_file: "/path/to/upstream-ca.pem"
 ```
 
-## 8. Configuring OPA (Policy Engine)
-To use Open Policy Agent instead of local `policy.json`:
-1.  Run OPA Server: `opa run -s` (on port 8181 default)
-2.  Update `config.yaml`:
-```yaml
-server:
-  addr: ":8080"
-  policy_type: "opa"
-  opa_url: "http://localhost:8181/v1/data/mcp/allow"
-```
-3.  Load Policy into OPA:
+## Configuring OPA (Open Policy Agent)
+1. Start OPA: `opa run --server --addr :8181`
+2. Load `policy.rego`:
+   ```bash
+   curl -X PUT http://localhost:8181/v1/policies/mcp \
+     --data-binary @policy.rego
+   ```
+3. Update `config.yaml`:
+   ```yaml
+   server:
+     policy_type: "opa"
+     opa:
+       server_url: "http://localhost:8181/v1/data/mcp/authz"
+   ```
+
+## Running Tests
 ```bash
-curl -X PUT http://localhost:8181/v1/policies/mcp \
-  --data-binary @opa-policy.rego
+go test -race ./...
 ```
 
+## License
+Licensed under the [Apache License 2.0](LICENSE).
