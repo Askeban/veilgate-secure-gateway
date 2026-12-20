@@ -205,28 +205,36 @@ type UpstreamConfig struct {
 	CAFile         string `mapstructure:"ca_file"`
 }
 
-func LoadConfig(path string) (*Config, error) {
-	v := viper.New()
+func newViper() *viper.Viper {
+	// Use "::" as key delimiter so map keys containing dots (e.g. SPIFFE IDs like
+	// "spiffe://corp.internal/agent/*", dotted tool names, or dotted JWKS kids)
+	// are not split into nested maps by Viper.
+	v := viper.NewWithOptions(viper.KeyDelimiter("::"))
 
 	// Defaults
-	v.SetDefault("server.addr", ":8080")
-	v.SetDefault("log.level", "info")
-	v.SetDefault("log.format", "json")
-	v.SetDefault("server.sse_enabled", false)
-	v.SetDefault("server.streamable_http_enabled", true)
-	v.SetDefault("server.aggregation_enabled", false)
-	v.SetDefault("auth.api_keys.enabled", true)
-	v.SetDefault("server.dlp_rules_path", "dlp_rules.json")
-	v.SetDefault("server.rate_limit.default_rps", 10)
-	v.SetDefault("server.rate_limit.default_burst", 20)
-	v.SetDefault("server.redis.enabled", false)
-	v.SetDefault("server.redis.addr", "localhost:6379")
-	v.SetDefault("server.redis.db", 0)
+	v.SetDefault("server::addr", ":8080")
+	v.SetDefault("log::level", "info")
+	v.SetDefault("log::format", "json")
+	v.SetDefault("server::sse_enabled", false)
+	v.SetDefault("server::streamable_http_enabled", true)
+	v.SetDefault("server::aggregation_enabled", false)
+	v.SetDefault("auth::api_keys::enabled", true)
+	v.SetDefault("server::dlp_rules_path", "dlp_rules.json")
+	v.SetDefault("server::rate_limit::default_rps", 10)
+	v.SetDefault("server::rate_limit::default_burst", 20)
+	v.SetDefault("server::redis::enabled", false)
+	v.SetDefault("server::redis::addr", "localhost:6379")
+	v.SetDefault("server::redis::db", 0)
 
-	// Env vars: SMG_SERVER_ADDR -> server.addr
+	// Env vars: SMG_SERVER_ADDR -> server::addr
 	v.SetEnvPrefix("SMG")
-	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+	v.SetEnvKeyReplacer(strings.NewReplacer("::", "_"))
 	v.AutomaticEnv()
+	return v
+}
+
+func LoadConfig(path string) (*Config, error) {
+	v := newViper()
 
 	if path != "" {
 		v.SetConfigFile(path)
@@ -253,7 +261,7 @@ func LoadConfig(path string) (*Config, error) {
 // WatchConfig watches the config file for changes and calls the callback with the new config.
 // This enables hot-reload when used with Kubernetes ConfigMap mounts or local file edits.
 func WatchConfig(path string, callback func(*Config)) {
-	v := viper.New()
+	v := newViper()
 
 	if path != "" {
 		v.SetConfigFile(path)
@@ -263,20 +271,6 @@ func WatchConfig(path string, callback func(*Config)) {
 		v.SetConfigType("yaml")
 	}
 
-	v.SetDefault("server.addr", ":8080")
-	v.SetDefault("log.level", "info")
-	v.SetDefault("log.format", "json")
-	v.SetDefault("server.sse_enabled", false)
-	v.SetDefault("server.streamable_http_enabled", true)
-	v.SetDefault("server.aggregation_enabled", false)
-	v.SetDefault("auth.api_keys.enabled", true)
-	v.SetDefault("server.dlp_rules_path", "dlp_rules.json")
-	v.SetDefault("server.rate_limit.default_rps", 10)
-	v.SetDefault("server.rate_limit.default_burst", 20)
-	v.SetDefault("server.redis.enabled", false)
-	v.SetDefault("server.redis.addr", "localhost:6379")
-	v.SetDefault("server.redis.db", 0)
-
 	if err := v.ReadInConfig(); err != nil {
 		slog.Warn("Config watch: failed to read initial config", "err", err)
 		return
@@ -284,12 +278,12 @@ func WatchConfig(path string, callback func(*Config)) {
 
 	v.OnConfigChange(func(e fsnotify.Event) {
 		slog.Info("Config file changed, reloading", "file", e.Name)
-		var cfg Config
-		if err := v.Unmarshal(&cfg); err != nil {
+		cfg, err := LoadConfig(v.ConfigFileUsed())
+		if err != nil {
 			slog.Error("Config reload failed to unmarshal", "err", err)
 			return
 		}
-		callback(&cfg)
+		callback(cfg)
 	})
 	v.WatchConfig()
 	slog.Info("Config file watch enabled", "path", v.ConfigFileUsed())
