@@ -93,9 +93,15 @@ func (g *GwTokAuthenticator) Authenticate(ctx context.Context, r *http.Request) 
 	}
 
 	sub, _ := claims["sub"].(string)
-	sid, _ := claims["sid"].(string)
+	sid := extractSessionID(claims)
 	psid, _ := claims["psid"].(string)
+	psid = sanitizeLineageToken(psid)
 	spiffeID, _ := claims["spiffe_id"].(string)
+	actChain, err := extractActChain(claims)
+	if err != nil {
+		return nil, err
+	}
+	ownerSub := resolveOwnerSubject(sub, actChain)
 	roles := extractRoles(claims, "roles")
 	scopes := extractScopes(claims)
 
@@ -107,6 +113,8 @@ func (g *GwTokAuthenticator) Authenticate(ctx context.Context, r *http.Request) 
 		SessionID:       sid,
 		ParentSessionID: psid,
 		TokenJTI:        jti,
+		OwnerSubject:    ownerSub,
+		ActChain:        actChain,
 		Roles:           roles,
 		Scopes:          scopes,
 		Claims:          claims,

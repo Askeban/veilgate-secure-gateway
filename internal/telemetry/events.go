@@ -18,6 +18,8 @@ type ToolCallEvent struct {
 	AgentID         string    `json:"agent_id,omitempty"`
 	TraceID         string    `json:"trace_id,omitempty"`
 	Subject         string    `json:"principal_subject"`
+	OwnerSubject    string    `json:"owner_subject,omitempty"`
+	ActChain        []string  `json:"act_chain,omitempty"`
 	AuthMethod      string    `json:"auth_method,omitempty"`
 	SPIFFEID        string    `json:"spiffe_id,omitempty"`
 	Roles           []string  `json:"roles,omitempty"`

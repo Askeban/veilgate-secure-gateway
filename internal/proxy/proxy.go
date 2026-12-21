@@ -505,7 +505,9 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	} else {
 		role = p.policy.GetRole(apiKey)
 	}
-	auditRec.SessionID = strings.TrimSpace(r.Header.Get("X-Session-ID"))
+	r.Header.Del("X-Owner-Subject")
+	r.Header.Del("X-Act-Chain")
+	auditRec.SessionID = auth.ResolveSessionID(principal, r.Header.Get("X-Session-ID"))
 	auditRec.AgentID = strings.TrimSpace(r.Header.Get("X-Agent-ID"))
 	auditRec.TraceID = parseTraceparent(r.Header.Get("traceparent"))
 

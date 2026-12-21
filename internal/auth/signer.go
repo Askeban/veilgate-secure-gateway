@@ -101,7 +101,7 @@ func (s *IdentitySigner) PublicKeyBase64() string {
 func (s *IdentitySigner) buildClaims(p *Principal, audience, sessionID string) map[string]any {
 	now := time.Now()
 	sub := "anonymous"
-	var roles, scopes []string
+	var roles, scopes, actChain []string
 	var spiffeID, psid string
 	if p != nil {
 		if p.Subject != "" {
@@ -110,7 +110,8 @@ func (s *IdentitySigner) buildClaims(p *Principal, audience, sessionID string) m
 		roles = p.Roles
 		scopes = p.Scopes
 		spiffeID = p.SPIFFEID
-		psid = p.ParentSessionID
+		psid = sanitizeLineageToken(p.ParentSessionID)
+		actChain = p.ActChain
 		if sessionID == "" {
 			sessionID = p.SessionID
 		}
@@ -118,6 +119,8 @@ func (s *IdentitySigner) buildClaims(p *Principal, audience, sessionID string) m
 	if sessionID == "" {
 		sessionID = "sess_" + strings.ReplaceAll(uuid.New().String(), "-", "")[:16]
 	}
+
+	ownerSub := resolveOwnerSubject(sub, actChain)
 
 	claims := map[string]any{
 		"sub": sub,
@@ -136,6 +139,12 @@ func (s *IdentitySigner) buildClaims(p *Principal, audience, sessionID string) m
 	}
 	if spiffeID != "" {
 		claims["spiffe_id"] = spiffeID
+	}
+	if ownerSub != "" {
+		claims["owner_sub"] = ownerSub
+	}
+	if act, err := buildActClaim(actChain); err == nil && act != nil {
+		claims["act"] = act
 	}
 	if len(roles) > 0 {
 		claims["roles"] = roles

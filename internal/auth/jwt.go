@@ -383,15 +383,28 @@ func (j *JWTAuthenticator) Authenticate(ctx context.Context, r *http.Request) (*
 	roles := extractRoles(claims, j.RolesClaim)
 	scopes := extractScopes(claims)
 
+	sid := extractSessionID(claims)
+	psid, _ := claims["psid"].(string)
+	psid = sanitizeLineageToken(psid)
+	actChain, err := extractActChain(claims)
+	if err != nil {
+		return nil, err
+	}
+	ownerSub := resolveOwnerSubject(sub, actChain)
+
 	return &Principal{
-		Subject:    sub,
-		AuthMethod: "jwt",
-		Issuer:     iss,
-		Roles:      roles,
-		Scopes:     scopes,
-		Claims:     claims,
-		RawToken:   tok,
-		ExpiresAt:  time.Unix(expUnix, 0),
+		Subject:         sub,
+		AuthMethod:      "jwt",
+		Issuer:          iss,
+		SessionID:       sid,
+		ParentSessionID: psid,
+		OwnerSubject:    ownerSub,
+		ActChain:        actChain,
+		Roles:           roles,
+		Scopes:          scopes,
+		Claims:          claims,
+		RawToken:        tok,
+		ExpiresAt:       time.Unix(expUnix, 0),
 	}, nil
 }
 

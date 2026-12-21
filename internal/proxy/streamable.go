@@ -108,12 +108,14 @@ func (p *Proxy) HandleStreamableHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Request-ID", requestID)
 
-	sessionID := strings.TrimSpace(r.Header.Get(mcpSessionHeader))
+	// Strip any client-supplied lineage headers before auth verification.
+	r.Header.Del("X-Owner-Subject")
+	r.Header.Del("X-Act-Chain")
+
+	// Deterministic unspoofable precedence: verified token sid > X-Session-ID > Mcp-Session-Id.
+	sessionID := auth.ResolveSessionID(principal, r.Header.Get("X-Session-ID"))
 	if sessionID == "" {
-		sessionID = strings.TrimSpace(r.Header.Get("X-Session-ID"))
-	}
-	if sessionID == "" && principal != nil && principal.SessionID != "" {
-		sessionID = principal.SessionID
+		sessionID = strings.TrimSpace(r.Header.Get(mcpSessionHeader))
 	}
 
 	auditRec := &audit.AuditRecord{
@@ -367,6 +369,10 @@ func (p *Proxy) publishToolEvent(rec *audit.AuditRecord, principal *auth.Princip
 	}
 	if principal != nil {
 		ev.ParentSessionID = principal.ParentSessionID
+		ev.OwnerSubject = principal.OwnerSubject
+		if len(principal.ActChain) > 0 {
+			ev.ActChain = append([]string(nil), principal.ActChain...)
+		}
 		ev.Roles = principal.Roles
 		ev.Scopes = principal.Scopes
 	}
@@ -532,6 +538,17 @@ func (p *Proxy) forwardWithPrincipal(ctx context.Context, originalHeaders http.H
 	upReq.Header.Set("Accept", "application/json, text/event-stream")
 
 	copyPropagatedHeaders(originalHeaders, upReq.Header)
+	// Enforce verified lineage headers upstream (never leak spoofed client X-Session-ID / X-Parent-Session-ID).
+	upReq.Header.Del("X-Owner-Subject")
+	upReq.Header.Del("X-Act-Chain")
+	if sessionID != "" {
+		upReq.Header.Set("X-Session-ID", sessionID)
+	}
+	if principal != nil && principal.ParentSessionID != "" {
+		upReq.Header.Set("X-Parent-Session-ID", principal.ParentSessionID)
+	} else if principal != nil && principal.SessionID != "" {
+		upReq.Header.Del("X-Parent-Session-ID")
+	}
 	p.injectAuthWithPrincipal(ctx, originalHeaders, upReq, u, principal, sessionID)
 
 	client := p.getClient(u.ID)
