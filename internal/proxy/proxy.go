@@ -839,10 +839,24 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Strip client-supplied lineage headers before auth resolution.
+	r.Header.Del("X-Owner-Subject")
+	r.Header.Del("X-Act-Chain")
+
 	// Rate Limit Check (SSE Message)
+	principal := auth.FromContext(r.Context())
 	apiKey := r.Header.Get("X-API-Key")
 	role := p.policy.GetRole(apiKey)
-	if !p.allowRequest(apiKey, role) {
+	rlKey := apiKey
+	if principal != nil {
+		if r := principal.PrimaryRole(); r != "" {
+			role = r
+		}
+		if principal.Subject != "" {
+			rlKey = principal.Subject
+		}
+	}
+	if !p.allowRequest(rlKey, role) {
 		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -857,10 +871,17 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 	originalHeaders := sessionState.Headers
 
 	// Fall back to API key captured on the SSE stream if not repeated on POST /message
-	if apiKey == "" && originalHeaders != nil {
+	if principal == nil && apiKey == "" && originalHeaders != nil {
 		apiKey = originalHeaders.Get("X-API-Key")
 		role = p.policy.GetRole(apiKey)
 	}
+
+	resolvedSessionID := auth.ResolveSessionID(principal, r.Header.Get("X-Session-ID"))
+	if resolvedSessionID == "" {
+		resolvedSessionID = sessionID
+	}
+	reqAgentID := strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+	reqTraceID := parseTraceparent(r.Header.Get("traceparent"))
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	body, err := io.ReadAll(r.Body)
@@ -874,6 +895,16 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		remoteAddr = r.TLS.PeerCertificates[0].Subject.CommonName
 	}
+	userIdentity := remoteAddr
+	authMethod := ""
+	spiffeID := ""
+	if principal != nil {
+		if principal.Subject != "" {
+			userIdentity = principal.Subject
+		}
+		authMethod = principal.AuthMethod
+		spiffeID = principal.SPIFFEID
+	}
 	reqRole := role
 
 	// 202 Accepted - processing async
@@ -885,7 +916,12 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		auditRec := &audit.AuditRecord{
 			Timestamp:    time.Now(),
 			EventID:      uuid.New().String(),
-			UserIdentity: remoteAddr,
+			SessionID:    resolvedSessionID,
+			AgentID:      reqAgentID,
+			TraceID:      reqTraceID,
+			UserIdentity: userIdentity,
+			AuthMethod:   authMethod,
+			SPIFFEID:     spiffeID,
 			Action:       "sse_request",
 			InputHash:    audit.ComputeHash(body),
 			Status:       "pending",
@@ -972,9 +1008,9 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			req.Params = json.RawMessage(newParams)
 			newBody, _ := json.Marshal(req)
 
-			// Forward using the original SSE connection headers
+			// Forward using the original SSE connection headers + verified principal/session lineage
 			startTime := time.Now()
-			resp, err := p.forward(originalHeaders, upstream, newBody)
+			resp, err := p.forwardWithPrincipal(context.Background(), originalHeaders, upstream, newBody, principal, resolvedSessionID)
 			auditRec.Latency = time.Since(startTime).Milliseconds()
 			if err != nil {
 				auditRec.Status = "error_upstream"
