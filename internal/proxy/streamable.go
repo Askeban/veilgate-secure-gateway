@@ -275,15 +275,17 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// JSON-Aware Input DLP Scan
-	if valid, reason := scanner.ScanJSONArguments(p.scanner, req.Params); !valid {
-		metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
-		auditRec.Status = "security_block_input"
-		auditRec.Log()
-		p.recordSpan(spanStart, auditRec, upstreamID, false)
-		p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
-		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
-		return
+	// JSON-Aware Input DLP Scan (race-safe scanner snapshot)
+	if sc := p.getScanner(); sc != nil {
+		if valid, reason := scanner.ScanJSONArguments(sc, req.Params); !valid {
+			metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+			auditRec.Status = "security_block_input"
+			auditRec.Log()
+			p.recordSpan(spanStart, auditRec, upstreamID, false)
+			p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
+			p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
+			return
+		}
 	}
 
 	if len(parts) < 2 {
@@ -320,7 +322,7 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
 		auditRec.Status = "error_read_response"
 		auditRec.Log()
@@ -328,12 +330,20 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 		p.writeRPCError(w, req.ID, -32002, "Failed to read upstream response")
 		return
 	}
+	if int64(len(respBytes)) > maxBodyBytes {
+		auditRec.Status = "error_response_too_large"
+		auditRec.Log()
+		p.recordSpan(spanStart, auditRec, upstreamID, false)
+		p.writeRPCError(w, req.ID, -32002, "Upstream response exceeds maximum allowed size")
+		return
+	}
 
-	safeResp := p.scanner.ScanOutput(string(respBytes))
+	safeResp, redacted, dlpHits := p.scanOutputWithPolicy(string(respBytes))
 	auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
-	redacted := safeResp != string(respBytes)
 	if redacted {
 		auditRec.Status = "success_redacted"
+	} else if len(dlpHits) > 0 {
+		auditRec.Status = "success_annotated"
 	} else {
 		auditRec.Status = "success"
 	}
@@ -341,6 +351,10 @@ func (p *Proxy) handleStreamableToolCall(w http.ResponseWriter, r *http.Request,
 	p.recordSpan(spanStart, auditRec, upstreamID, true)
 	p.publishToolEvent(auditRec, principal, upstreamID, "allow", redacted)
 
+	stripDLPHeaders(w.Header())
+	if len(dlpHits) > 0 {
+		w.Header().Set("X-DLP-Hits", strings.Join(dlpHits, ","))
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write([]byte(safeResp))

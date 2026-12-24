@@ -37,9 +37,10 @@ type Proxy struct {
 	client    *http.Client            // Default client
 	clients   map[string]*http.Client // Custom clients per upstream
 	upstreams map[string]config.UpstreamConfig
-	policy      policy.Engine
-	scanner     scanner.StreamInspector // Upgrade interface
-	redis       *cache.Client           // Distributed cache
+	policy          policy.Engine
+	scanner         scanner.StreamInspector // Upgrade interface
+	outputDLPAction string                  // "redact" | "annotate" (paired_mode)
+	redis           *cache.Client           // Distributed cache
 	authChain   auth.Authenticator      // Optional enterprise/SPIFFE/Taintwall auth chain
 	authCfg     config.AuthConfig
 	signer      *auth.IdentitySigner        // Optional Ed25519 identity assertion / Taintwall gw_tok minter
@@ -127,9 +128,10 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 		client:       defaultClient,
 		clients:      clients,
 		upstreams:    upstreams,
-		policy:       pol,
-		scanner:      sc,
-		breakers:     breakers,
+		policy:          pol,
+		scanner:         sc,
+		outputDLPAction: cfg.Server.EffectiveOutputDLPAction(),
+		breakers:        breakers,
 		redis:        redisClient,
 		authCfg:      cfg.Auth,
 		oauthMgr:     upstream.NewOAuthTokenManager(defaultClient),
@@ -235,6 +237,16 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 		})
 	}
 
+	var reloadedScanner scanner.StreamInspector
+	if cfg.Server.DLPRulesPath != "" {
+		sc, err := scanner.NewTokenScannerFromRulesStrict(cfg.Server.DLPRulesPath)
+		if err != nil {
+			slog.Error("Config reload: failed to load DLP rules, retaining active scanner", "path", cfg.Server.DLPRulesPath, "err", err)
+		} else {
+			reloadedScanner = sc
+		}
+	}
+
 	p.mu.Lock()
 	oldStdio := p.stdioClients
 	p.upstreams = newUpstreams
@@ -242,6 +254,10 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 	p.breakers = newBreakers
 	p.stdioClients = newStdio
 	p.rateLimitCfg = cfg.Server.RateLimit
+	p.outputDLPAction = cfg.Server.EffectiveOutputDLPAction()
+	if reloadedScanner != nil {
+		p.scanner = reloadedScanner
+	}
 	p.mu.Unlock()
 
 	for _, sc := range oldStdio {
@@ -261,6 +277,38 @@ func (p *Proxy) getUpstream(id string) (config.UpstreamConfig, bool) {
 	defer p.mu.RUnlock()
 	u, ok := p.upstreams[id]
 	return u, ok
+}
+
+func (p *Proxy) getScanner() scanner.StreamInspector {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.scanner
+}
+
+func (p *Proxy) scanOutputWithPolicy(raw string) (safeBody string, redacted bool, dlpHits []string) {
+	p.mu.RLock()
+	sc := p.scanner
+	action := p.outputDLPAction
+	p.mu.RUnlock()
+
+	if sc == nil {
+		return raw, false, nil
+	}
+	if action == "annotate" {
+		if annotator, ok := sc.(scanner.OutputAnnotator); ok {
+			return raw, false, annotator.ScanOutputAnnotate(raw)
+		}
+	}
+	out := sc.ScanOutput(raw)
+	return out, out != raw, nil
+}
+
+func stripDLPHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-dlp-") {
+			h.Del(k)
+		}
+	}
 }
 
 func (p *Proxy) snapshotUpstreams() map[string]config.UpstreamConfig {
@@ -578,15 +626,17 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Input Scan
-	if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
-		metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
-		auditRec.Status = "security_block_input"
-		auditRec.Log()
-		p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
-		metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
-		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
-		return
+	// Input Scan (JSON-aware + race-safe scanner snapshot)
+	if sc := p.getScanner(); sc != nil {
+		if valid, reason := scanner.ScanJSONArguments(sc, req.Params); !valid {
+			metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+			auditRec.Status = "security_block_input"
+			auditRec.Log()
+			p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
+			metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
+			p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
+			return
+		}
 	}
 
 	slog.Debug("Forwarding request", "method", req.Method, "upstream", upstreamID, "role", role)
@@ -605,8 +655,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstreamResp.Body.Close()
 
-	// Read Response Body for Hashing (bounded)
-	respBodyBytes, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, maxBodyBytes))
+	// Read Response Body for Hashing (bounded + fail closed on overflow)
+	respBodyBytes, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, maxBodyBytes+1))
 	if readErr != nil {
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "500", upstreamID).Inc()
 		auditRec.Status = "error_read_response"
@@ -614,29 +664,41 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		p.writeRPCError(w, req.ID, -32002, "Failed to read upstream response")
 		return
 	}
+	if int64(len(respBodyBytes)) > maxBodyBytes {
+		metrics.HTTPRequestsTotal.WithLabelValues("POST", "502", upstreamID).Inc()
+		auditRec.Status = "error_response_too_large"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32002, "Upstream response exceeds maximum allowed size")
+		return
+	}
 	auditRec.OutputHash = audit.ComputeHash(respBodyBytes)
 
 	if upstreamResp.StatusCode != http.StatusOK {
-		// Body already read above (respBodyBytes), no need to read again
-		slog.Error("Upstream responded with non-200 status", "upstream", upstreamID, "status", upstreamResp.StatusCode, "body", string(respBodyBytes))
+		// Never log raw upstream error bodies (may contain secrets); redact emitted error envelope.
+		slog.Error("Upstream responded with non-200 status", "upstream", upstreamID, "status", upstreamResp.StatusCode, "bytes", len(respBodyBytes), "output_hash", auditRec.OutputHash)
+		stripDLPHeaders(w.Header())
 		var rpcErrResp JSONRPCResp
 		if json.Unmarshal(respBodyBytes, &rpcErrResp) == nil && rpcErrResp.Error != nil {
-			p.writeRPCError(w, req.ID, rpcErrResp.Error.Code, rpcErrResp.Error.Message)
+			errMsg := rpcErrResp.Error.Message
+			if sc := p.getScanner(); sc != nil {
+				errMsg = sc.ScanOutput(errMsg)
+			}
+			p.writeRPCError(w, req.ID, rpcErrResp.Error.Code, errMsg)
 		} else {
-			p.writeRPCError(w, req.ID, -32002, fmt.Sprintf("Upstream error: status %d, response: %s", upstreamResp.StatusCode, string(respBodyBytes)))
+			p.writeRPCError(w, req.ID, -32002, fmt.Sprintf("Upstream error: status %d", upstreamResp.StatusCode))
 		}
 		return
 	}
 
 	// 4. Output Scan & Write
-	// Since we read the body for hashing, we use ScanOutput (string) instead of ScanStream
-	safeBody := p.scanner.ScanOutput(string(respBodyBytes))
+	safeBody, redacted, dlpHits := p.scanOutputWithPolicy(string(respBodyBytes))
 
-	// Audit Redaction Check
-	redacted := safeBody != string(respBodyBytes)
+	// Audit Redaction / Annotation Check
 	if redacted {
 		auditRec.Status = "success_redacted"
-		// Optionally update hash to reflect what was actually sent
+		auditRec.OutputHash = audit.ComputeHash([]byte(safeBody))
+	} else if len(dlpHits) > 0 {
+		auditRec.Status = "success_annotated"
 		auditRec.OutputHash = audit.ComputeHash([]byte(safeBody))
 	} else {
 		auditRec.Status = "success"
@@ -644,12 +706,21 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	auditRec.Log()
 	p.publishToolEvent(auditRec, principal, upstreamID, "allow", redacted)
 
-	// Write Response headers
+	// Copy upstream response headers FIRST while skipping untrusted X-DLP-* and stale Content-Length.
 	for k, vv := range upstreamResp.Header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-dlp-") || lk == "content-length" {
+			continue
+		}
 		for _, v := range vv {
 			w.Header().Add(k, v)
 		}
 	}
+	stripDLPHeaders(w.Header())
+	if len(dlpHits) > 0 {
+		w.Header().Set("X-DLP-Hits", strings.Join(dlpHits, ","))
+	}
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(safeBody)))
 	w.Header().Set("X-Request-ID", requestID)
 	w.WriteHeader(upstreamResp.StatusCode)
 	w.Write([]byte(safeBody))
@@ -971,13 +1042,15 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", reqRole, "allow").Inc()
 
-			// Input DLP Scan
-			if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
-				metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
-				auditRec.Status = "security_block_input"
-				auditRec.Log()
-				p.sendSessionError(sessionState, req.ID, -32003, "Security Block: "+reason)
-				return
+			// Input DLP Scan (JSON-aware + race-safe)
+			if sc := p.getScanner(); sc != nil {
+				if valid, reason := scanner.ScanJSONArguments(sc, req.Params); !valid {
+					metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+					auditRec.Status = "security_block_input"
+					auditRec.Log()
+					p.sendSessionError(sessionState, req.ID, -32003, "Security Block: "+reason)
+					return
+				}
 			}
 
 			// Split upstream_tool
@@ -1020,11 +1093,29 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			defer resp.Body.Close()
 
-			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-			// DLP: Scan output before sending to client
-			safeResp := p.scanner.ScanOutput(string(respBytes))
+			respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+			if readErr != nil {
+				auditRec.Status = "error_read_response"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32002, "Failed to read upstream response")
+				return
+			}
+			if int64(len(respBytes)) > maxBodyBytes {
+				auditRec.Status = "error_response_too_large"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32002, "Upstream response exceeds maximum allowed size")
+				return
+			}
+			// DLP: Legacy SSE cannot attach per-message X-DLP-Hits headers (headers were sent on GET /sse),
+			// so always retain redaction on this transport.
+			safeResp := string(respBytes)
+			redacted := false
+			if sc := p.getScanner(); sc != nil {
+				safeResp = sc.ScanOutput(safeResp)
+				redacted = safeResp != string(respBytes)
+			}
 			auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
-			if safeResp != string(respBytes) {
+			if redacted {
 				auditRec.Status = "success_redacted"
 			} else {
 				auditRec.Status = "success"

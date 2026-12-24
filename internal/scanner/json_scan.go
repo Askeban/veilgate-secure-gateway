@@ -29,7 +29,10 @@ func scanValue(sc Inspector, v any) (bool, string) {
 			}
 		}
 	case map[string]any:
-		for _, item := range val {
+		for key, item := range val {
+			if ok, reason := sc.ScanInput(key); !ok {
+				return false, reason
+			}
 			if ok, reason := scanValue(sc, item); !ok {
 				return false, reason
 			}
