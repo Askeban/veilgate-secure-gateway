@@ -1,0 +1,6 @@
+apiVersion: v2
+name: veilgate
+description: Enterprise Open-Source MCP Security Gateway (OIDC/OAuth 2.1, SPIFFE/SPIRE, CEL, DLP, Taintwall-compatible)
+type: application
+version: 0.2.0
+appVersion: "0.2.0"

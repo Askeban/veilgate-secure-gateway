@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"secure-mcp-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
 )
 
 // Mock Policy Engine that allows everything

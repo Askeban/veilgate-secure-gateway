@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
 )
 
 func TestE2E_GatewayIntegration(t *testing.T) {

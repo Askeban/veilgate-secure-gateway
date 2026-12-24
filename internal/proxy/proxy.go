@@ -4,22 +4,26 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"secure-mcp-gateway/internal/audit"
-	"secure-mcp-gateway/internal/cache"
-	"secure-mcp-gateway/internal/config"
-	"secure-mcp-gateway/internal/identity"
-	"secure-mcp-gateway/internal/metrics"
-	"secure-mcp-gateway/internal/policy"
-	"secure-mcp-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/audit"
+	"github.com/Askeban/veilgate-secure-gateway/internal/auth"
+	"github.com/Askeban/veilgate-secure-gateway/internal/cache"
+	"github.com/Askeban/veilgate-secure-gateway/internal/config"
+	"github.com/Askeban/veilgate-secure-gateway/internal/identity"
+	"github.com/Askeban/veilgate-secure-gateway/internal/metrics"
+	"github.com/Askeban/veilgate-secure-gateway/internal/policy"
+	"github.com/Askeban/veilgate-secure-gateway/internal/scanner"
+	"github.com/Askeban/veilgate-secure-gateway/internal/security"
+	"github.com/Askeban/veilgate-secure-gateway/internal/telemetry"
+	"github.com/Askeban/veilgate-secure-gateway/internal/upstream"
 
 	"github.com/google/uuid"
 	"github.com/sony/gobreaker"
@@ -33,10 +37,21 @@ type Proxy struct {
 	client    *http.Client            // Default client
 	clients   map[string]*http.Client // Custom clients per upstream
 	upstreams map[string]config.UpstreamConfig
-	policy    policy.Engine
-	scanner   scanner.StreamInspector // Upgrade interface
-	redis     *cache.Client           // Distributed cache
-	sessions  sync.Map                // map[string]SessionState (SSE session ID -> state)
+	policy          policy.Engine
+	scanner         scanner.StreamInspector // Upgrade interface
+	outputDLPAction string                  // "redact" | "annotate" (paired_mode)
+	redis           *cache.Client           // Distributed cache
+	authChain   auth.Authenticator      // Optional enterprise/SPIFFE/Taintwall auth chain
+	authCfg     config.AuthConfig
+	signer      *auth.IdentitySigner        // Optional Ed25519 identity assertion / Taintwall gw_tok minter
+	pinner      *security.ToolPinner        // Optional Taintwall-compatible SHA-256 tool pinner
+	oauthMgr     *upstream.OAuthTokenManager     // OAuth2 client_credentials & RFC 8693 token exchange
+	stdioClients map[string]*upstream.StdioClient // Inline stdio MCP child processes (transport: "stdio")
+	tracer       *telemetry.Exporter             // Optional async OTLP/HTTP trace exporter
+	eventBus    *telemetry.EventBus         // Live SSE RBAC/MCP event stream for Taintwall DAG ingestion
+	healthStop  context.CancelFunc
+	sessions    sync.Map                // map[string]SessionState (SSE session ID -> state)
+	mcpSessions sync.Map                // map[string]streamableSession (Streamable HTTP Mcp-Session-Id -> state)
 
 	breakers       map[string]*gobreaker.CircuitBreaker
 	limiters       sync.Map // map[string]*rate.Limiter (API Key -> Limiter)
@@ -68,10 +83,14 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 	upstreams := make(map[string]config.UpstreamConfig)
 	clients := make(map[string]*http.Client)
 	breakers := make(map[string]*gobreaker.CircuitBreaker)
+	stdioClients := make(map[string]*upstream.StdioClient)
 	defaultClient := &http.Client{Timeout: 30 * time.Second}
 
 	for _, u := range cfg.Upstreams {
 		upstreams[u.ID] = u
+		if u.Transport == config.TransportStdio {
+			stdioClients[u.ID] = upstream.NewStdioClient(u.Stdio)
+		}
 
 		// Check for mTLS config
 		if u.ClientCertFile != "" || u.CAFile != "" {
@@ -109,12 +128,71 @@ func NewProxy(cfg *config.Config, pol policy.Engine, sc scanner.StreamInspector,
 		client:       defaultClient,
 		clients:      clients,
 		upstreams:    upstreams,
-		policy:       pol,
-		scanner:      sc,
-		breakers:     breakers,
+		policy:          pol,
+		scanner:         sc,
+		outputDLPAction: cfg.Server.EffectiveOutputDLPAction(),
+		breakers:        breakers,
 		redis:        redisClient,
+		authCfg:      cfg.Auth,
+		oauthMgr:     upstream.NewOAuthTokenManager(defaultClient),
+		stdioClients: stdioClients,
+		eventBus:     telemetry.NewEventBus(),
 		rateLimitCfg: cfg.Server.RateLimit,
 		toolCacheTTL: 5 * time.Minute,
+	}
+}
+
+// EventBus returns the live MCP/RBAC event bus (for GET /internal/events/stream).
+func (p *Proxy) EventBus() *telemetry.EventBus {
+	return p.eventBus
+}
+
+// SetAuthenticator configures the inbound Authenticator chain (OIDC/JWT, SPIFFE, Taintwall gw_tok, mTLS, API key).
+func (p *Proxy) SetAuthenticator(a auth.Authenticator) {
+	p.authChain = a
+}
+
+// SetIdentitySigner configures the outbound Ed25519 identity assertion / Taintwall gw_tok minter.
+func (p *Proxy) SetIdentitySigner(s *auth.IdentitySigner) {
+	p.signer = s
+}
+
+// SetToolPinner configures Taintwall-compatible SHA-256 tool definition pinning.
+func (p *Proxy) SetToolPinner(tp *security.ToolPinner) {
+	p.pinner = tp
+}
+
+// SetTracer configures the async OTLP/HTTP trace exporter.
+func (p *Proxy) SetTracer(exp *telemetry.Exporter) {
+	p.tracer = exp
+}
+
+// CloseStdioClients terminates all inline stdio MCP subprocesses cleanly.
+func (p *Proxy) CloseStdioClients() {
+	p.mu.Lock()
+	clients := p.stdioClients
+	p.stdioClients = make(map[string]*upstream.StdioClient)
+	p.mu.Unlock()
+	for _, sc := range clients {
+		sc.Close()
+	}
+}
+
+func (p *Proxy) getStdioClient(id string) (*upstream.StdioClient, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	sc, ok := p.stdioClients[id]
+	return sc, ok
+}
+
+// StopHealthChecks stops the background upstream health-check goroutine cleanly.
+func (p *Proxy) StopHealthChecks() {
+	p.mu.Lock()
+	cancel := p.healthStop
+	p.healthStop = nil
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -123,9 +201,13 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 	newUpstreams := make(map[string]config.UpstreamConfig, len(cfg.Upstreams))
 	newClients := make(map[string]*http.Client, len(cfg.Upstreams))
 	newBreakers := make(map[string]*gobreaker.CircuitBreaker, len(cfg.Upstreams))
+	newStdio := make(map[string]*upstream.StdioClient)
 
 	for _, u := range cfg.Upstreams {
 		newUpstreams[u.ID] = u
+		if u.Transport == config.TransportStdio {
+			newStdio[u.ID] = upstream.NewStdioClient(u.Stdio)
+		}
 		if u.ClientCertFile != "" || u.CAFile != "" {
 			tlsConfig, err := identity.LoadClientTLSConfig(u.ClientCertFile, u.ClientKeyFile, u.CAFile)
 			if err != nil {
@@ -155,12 +237,32 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 		})
 	}
 
+	var reloadedScanner scanner.StreamInspector
+	if cfg.Server.DLPRulesPath != "" {
+		sc, err := scanner.NewTokenScannerFromRulesStrict(cfg.Server.DLPRulesPath)
+		if err != nil {
+			slog.Error("Config reload: failed to load DLP rules, retaining active scanner", "path", cfg.Server.DLPRulesPath, "err", err)
+		} else {
+			reloadedScanner = sc
+		}
+	}
+
 	p.mu.Lock()
+	oldStdio := p.stdioClients
 	p.upstreams = newUpstreams
 	p.clients = newClients
 	p.breakers = newBreakers
+	p.stdioClients = newStdio
 	p.rateLimitCfg = cfg.Server.RateLimit
+	p.outputDLPAction = cfg.Server.EffectiveOutputDLPAction()
+	if reloadedScanner != nil {
+		p.scanner = reloadedScanner
+	}
 	p.mu.Unlock()
+
+	for _, sc := range oldStdio {
+		sc.Close()
+	}
 
 	// Clear limiters safely without copying sync.Map
 	p.limiters.Range(func(key, _ any) bool {
@@ -175,6 +277,38 @@ func (p *Proxy) getUpstream(id string) (config.UpstreamConfig, bool) {
 	defer p.mu.RUnlock()
 	u, ok := p.upstreams[id]
 	return u, ok
+}
+
+func (p *Proxy) getScanner() scanner.StreamInspector {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.scanner
+}
+
+func (p *Proxy) scanOutputWithPolicy(raw string) (safeBody string, redacted bool, dlpHits []string) {
+	p.mu.RLock()
+	sc := p.scanner
+	action := p.outputDLPAction
+	p.mu.RUnlock()
+
+	if sc == nil {
+		return raw, false, nil
+	}
+	if action == "annotate" {
+		if annotator, ok := sc.(scanner.OutputAnnotator); ok {
+			return raw, false, annotator.ScanOutputAnnotate(raw)
+		}
+	}
+	out := sc.ScanOutput(raw)
+	return out, out != raw, nil
+}
+
+func stripDLPHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), "x-dlp-") {
+			h.Del(k)
+		}
+	}
 }
 
 func (p *Proxy) snapshotUpstreams() map[string]config.UpstreamConfig {
@@ -268,23 +402,44 @@ func (p *Proxy) allowRequest(apiKey string, role string) bool {
 	return p.getLimiter(apiKey, role).Allow()
 }
 
-// StartHealthChecks begins periodic health checking of all upstreams
+// StartHealthChecks begins periodic health checking of all upstreams.
 func (p *Proxy) StartHealthChecks(interval time.Duration) {
+	ctx, cancel := context.WithCancel(context.Background())
+	p.mu.Lock()
+	if p.healthStop != nil {
+		p.healthStop()
+	}
+	p.healthStop = cancel
+	p.mu.Unlock()
+
 	go func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for range ticker.C {
-			for id, u := range p.snapshotUpstreams() {
-				healthURL := strings.TrimRight(u.BaseURL, "/") + "/healthz"
-				client := p.getClient(id)
-				resp, err := client.Get(healthURL)
-				healthy := err == nil && resp != nil && resp.StatusCode == http.StatusOK
-				if resp != nil {
-					resp.Body.Close()
-				}
-				p.upstreamHealth.Store(id, healthy)
-				if !healthy {
-					slog.Warn("Upstream health check failed", "upstream", id, "err", err)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				for id, u := range p.snapshotUpstreams() {
+					if u.Transport == config.TransportStdio {
+						p.upstreamHealth.Store(id, true)
+						continue
+					}
+					healthURL := strings.TrimRight(u.BaseURL, "/") + "/healthz"
+					client := p.getClient(id)
+					req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+					if err != nil {
+						continue
+					}
+					resp, err := client.Do(req)
+					healthy := err == nil && resp != nil && resp.StatusCode == http.StatusOK
+					if resp != nil {
+						resp.Body.Close()
+					}
+					p.upstreamHealth.Store(id, healthy)
+					if !healthy {
+						slog.Warn("Upstream health check failed", "upstream", id, "err", err)
+					}
 				}
 			}
 		}
@@ -373,12 +528,39 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	auditRec.RequestID = requestID
 
-	// 2.1 Security Checks
-	// TODO: Get Role from Header (API Key) correctly
+	// 2.1 Unified Authentication (OIDC/JWT, SPIFFE, Taintwall gw_tok, mTLS, API Key)
+	principal, authErr := p.authenticateRequest(r)
+	if authErr != nil && !errors.Is(authErr, auth.ErrNotApplicable) {
+		auth.WriteUnauthorizedChallenge(w, p.authCfg.MCPOAuth, "Unauthorized: "+authErr.Error())
+		return
+	}
+	if principal == nil && p.authCfg.RequireAuth {
+		auth.WriteUnauthorizedChallenge(w, p.authCfg.MCPOAuth, "Unauthorized: credentials required")
+		return
+	}
+
 	apiKey := r.Header.Get("X-API-Key")
-	role := p.policy.GetRole(apiKey)
+	role := ""
+	rlKey := apiKey
+	if principal != nil {
+		role = principal.PrimaryRole()
+		auditRec.UserIdentity = principal.Subject
+		auditRec.AuthMethod = principal.AuthMethod
+		auditRec.SPIFFEID = principal.SPIFFEID
+		if rlKey == "" {
+			rlKey = principal.Subject
+		}
+	} else {
+		role = p.policy.GetRole(apiKey)
+	}
+	r.Header.Del("X-Owner-Subject")
+	r.Header.Del("X-Act-Chain")
+	auditRec.SessionID = auth.ResolveSessionID(principal, r.Header.Get("X-Session-ID"))
+	auditRec.AgentID = strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+	auditRec.TraceID = parseTraceparent(r.Header.Get("traceparent"))
+
 	// Rate Limit Check
-	if !p.allowRequest(apiKey, role) {
+	if !p.allowRequest(rlKey, role) {
 		metrics.RateLimitsExceededTotal.WithLabelValues(role).Inc()
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "429", upstreamID).Inc()
 		p.writeRPCError(w, req.ID, -32005, "Rate limit exceeded")
@@ -390,9 +572,17 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 
 	// Defer check if method is standard MCP tools/call, because the real tool is inside params.
 	if toolName != "tools/call" && toolName != "call_tool" {
-		if !p.policy.AllowTool(role, toolName) {
+		dec := p.evaluatePolicy(policy.EvalRequest{
+			Principal: principal,
+			Method:    req.Method,
+			Upstream:  upstreamID,
+			Tool:      toolName,
+		})
+		auditRec.PolicyRuleID = dec.RuleID
+		if !dec.Allow {
 			metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", role, "deny").Inc()
 			metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
+			p.publishToolEvent(auditRec, principal, upstreamID, "deny", false)
 			p.writeRPCError(w, req.ID, -32001, "Permission Denied: Tool not allowed")
 			return
 		}
@@ -409,43 +599,51 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		metrics.PolicyEvaluationsTotal.WithLabelValues("allow_function", role, "allow").Inc()
 	}
 
-	// Policy Check for tools/call (specific audit logging)
+	// Policy Check for tools/call (specific audit logging + CEL args)
 	if req.Method == "tools/call" || req.Method == "call_tool" {
 		auditRec.Action = "tools/call"
-		// Try to extract tool name from Params for audit
-		// Simple approach: unmarshal params to map
-		var params map[string]interface{}
-		_ = json.Unmarshal(req.Params, &params)
-		if name, ok := params["name"].(string); ok {
-			auditRec.ToolName = name
+		var params struct {
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
 		}
+		_ = json.Unmarshal(req.Params, &params)
+		auditRec.ToolName = params.Name
 
-		if !p.policy.AllowTool(role, auditRec.ToolName) {
+		dec := p.evaluatePolicy(policy.EvalRequest{
+			Principal: principal,
+			Method:    req.Method,
+			Upstream:  upstreamID,
+			Tool:      auditRec.ToolName,
+			Arguments: params.Arguments,
+		})
+		auditRec.PolicyRuleID = dec.RuleID
+		if !dec.Allow {
 			auditRec.Status = "denied_policy"
 			auditRec.Log()
+			p.publishToolEvent(auditRec, principal, upstreamID, "deny", false)
 			p.writeRPCError(w, req.ID, -32001, "Policy denied tool: "+auditRec.ToolName)
 			return
 		}
 	}
 
-	// Input Scan
-	if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
-		metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
-		auditRec.Status = "security_block_input"
-		auditRec.Log()
-		metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
-		p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
-		return
+	// Input Scan (JSON-aware + race-safe scanner snapshot)
+	if sc := p.getScanner(); sc != nil {
+		if valid, reason := scanner.ScanJSONArguments(sc, req.Params); !valid {
+			metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+			auditRec.Status = "security_block_input"
+			auditRec.Log()
+			p.publishToolEvent(auditRec, principal, upstreamID, "dlp_block", false)
+			metrics.HTTPRequestsTotal.WithLabelValues("POST", "403", upstreamID).Inc()
+			p.writeRPCError(w, req.ID, -32003, "Security Block: "+reason)
+			return
+		}
 	}
 
 	slog.Debug("Forwarding request", "method", req.Method, "upstream", upstreamID, "role", role)
 
 	// 3. Forward to Upstream
-	// We need to capture the response to hash it.
-	// We can use a custom writer, but Proxying via p.forward returns *http.Response
-	// so we can just read that body.
 	startTime := time.Now()
-	upstreamResp, err := p.forward(r.Header, upstream, bodyBytes)
+	upstreamResp, err := p.forwardWithPrincipal(r.Context(), r.Header, upstream, bodyBytes, principal, auditRec.SessionID)
 	auditRec.Latency = time.Since(startTime).Milliseconds()
 
 	if err != nil {
@@ -457,8 +655,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstreamResp.Body.Close()
 
-	// Read Response Body for Hashing (bounded)
-	respBodyBytes, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, maxBodyBytes))
+	// Read Response Body for Hashing (bounded + fail closed on overflow)
+	respBodyBytes, readErr := io.ReadAll(io.LimitReader(upstreamResp.Body, maxBodyBytes+1))
 	if readErr != nil {
 		metrics.HTTPRequestsTotal.WithLabelValues("POST", "500", upstreamID).Inc()
 		auditRec.Status = "error_read_response"
@@ -466,40 +664,63 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 		p.writeRPCError(w, req.ID, -32002, "Failed to read upstream response")
 		return
 	}
+	if int64(len(respBodyBytes)) > maxBodyBytes {
+		metrics.HTTPRequestsTotal.WithLabelValues("POST", "502", upstreamID).Inc()
+		auditRec.Status = "error_response_too_large"
+		auditRec.Log()
+		p.writeRPCError(w, req.ID, -32002, "Upstream response exceeds maximum allowed size")
+		return
+	}
 	auditRec.OutputHash = audit.ComputeHash(respBodyBytes)
 
 	if upstreamResp.StatusCode != http.StatusOK {
-		// Body already read above (respBodyBytes), no need to read again
-		slog.Error("Upstream responded with non-200 status", "upstream", upstreamID, "status", upstreamResp.StatusCode, "body", string(respBodyBytes))
+		// Never log raw upstream error bodies (may contain secrets); redact emitted error envelope.
+		slog.Error("Upstream responded with non-200 status", "upstream", upstreamID, "status", upstreamResp.StatusCode, "bytes", len(respBodyBytes), "output_hash", auditRec.OutputHash)
+		stripDLPHeaders(w.Header())
 		var rpcErrResp JSONRPCResp
 		if json.Unmarshal(respBodyBytes, &rpcErrResp) == nil && rpcErrResp.Error != nil {
-			p.writeRPCError(w, req.ID, rpcErrResp.Error.Code, rpcErrResp.Error.Message)
+			errMsg := rpcErrResp.Error.Message
+			if sc := p.getScanner(); sc != nil {
+				errMsg = sc.ScanOutput(errMsg)
+			}
+			p.writeRPCError(w, req.ID, rpcErrResp.Error.Code, errMsg)
 		} else {
-			p.writeRPCError(w, req.ID, -32002, fmt.Sprintf("Upstream error: status %d, response: %s", upstreamResp.StatusCode, string(respBodyBytes)))
+			p.writeRPCError(w, req.ID, -32002, fmt.Sprintf("Upstream error: status %d", upstreamResp.StatusCode))
 		}
 		return
 	}
 
 	// 4. Output Scan & Write
-	// Since we read the body for hashing, we use ScanOutput (string) instead of ScanStream
-	safeBody := p.scanner.ScanOutput(string(respBodyBytes))
+	safeBody, redacted, dlpHits := p.scanOutputWithPolicy(string(respBodyBytes))
 
-	// Audit Redaction Check
-	if safeBody != string(respBodyBytes) {
+	// Audit Redaction / Annotation Check
+	if redacted {
 		auditRec.Status = "success_redacted"
-		// Optionally update hash to reflect what was actually sent
+		auditRec.OutputHash = audit.ComputeHash([]byte(safeBody))
+	} else if len(dlpHits) > 0 {
+		auditRec.Status = "success_annotated"
 		auditRec.OutputHash = audit.ComputeHash([]byte(safeBody))
 	} else {
 		auditRec.Status = "success"
 	}
 	auditRec.Log()
+	p.publishToolEvent(auditRec, principal, upstreamID, "allow", redacted)
 
-	// Write Response headers
+	// Copy upstream response headers FIRST while skipping untrusted X-DLP-* and stale Content-Length.
 	for k, vv := range upstreamResp.Header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-dlp-") || lk == "content-length" {
+			continue
+		}
 		for _, v := range vv {
 			w.Header().Add(k, v)
 		}
 	}
+	stripDLPHeaders(w.Header())
+	if len(dlpHits) > 0 {
+		w.Header().Set("X-DLP-Hits", strings.Join(dlpHits, ","))
+	}
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(safeBody)))
 	w.Header().Set("X-Request-ID", requestID)
 	w.WriteHeader(upstreamResp.StatusCode)
 	w.Write([]byte(safeBody))
@@ -516,59 +737,14 @@ func splitTool(method string) (string, string) {
 }
 
 func (p *Proxy) forward(originalHeaders http.Header, u config.UpstreamConfig, body []byte) (*http.Response, error) {
-	// Construct Upstream URL
-	// If base_url ends with /, trim it.
-	targetURL := strings.TrimRight(u.BaseURL, "/") + "/message" // Using /message as standard per Adapter
-
-	upReq, err := http.NewRequest("POST", targetURL, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	upReq.Header.Set("Content-Type", "application/json")
-
-	// Inject Credentials
-	p.injectAuth(originalHeaders, upReq, u)
-
-	// Select client
-	client := p.getClient(u.ID)
-
-	// Execute via Circuit Breaker
-	var resp *http.Response
-	cb, ok := p.getBreaker(u.ID)
-	if !ok {
-		// Fallback if no breaker found (shouldn't happen given constructor)
-		return client.Do(upReq)
-	}
-
-	_, cbErr := cb.Execute(func() (interface{}, error) {
-		var err error
-		resp, err = client.Do(upReq)
-		if err != nil {
-			return nil, err
-		}
-		if resp.StatusCode >= 500 {
-			// Count 5xx as failures for CB
-			return nil, fmt.Errorf("upstream 5xx: %d", resp.StatusCode)
-		}
-		return nil, nil
-	})
-
-	if cbErr != nil {
-		if strings.Contains(cbErr.Error(), "circuit breaker is open") {
-			metrics.CircuitBreakerTripsTotal.WithLabelValues(u.ID).Inc()
-		}
-		// If we got a response (e.g. 500), we want to return it despite the CB error
-		if resp != nil {
-			return resp, nil
-		}
-		// Otherwise (network error or CB open), return the error
-		return nil, cbErr
-	}
-
-	return resp, nil
+	return p.forwardWithContext(context.Background(), originalHeaders, u, body)
 }
 
 func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u config.UpstreamConfig) {
+	p.injectAuthWithPrincipal(req.Context(), originalHeaders, req, u, nil, "")
+}
+
+func (p *Proxy) injectAuthWithPrincipal(ctx context.Context, originalHeaders http.Header, req *http.Request, u config.UpstreamConfig, principal *auth.Principal, sessionID string) {
 	switch u.AuthType {
 	case config.AuthTypeApiKey:
 		if key, ok := u.Auth["key"].(string); ok {
@@ -576,11 +752,15 @@ func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u con
 			if h, exists := u.Auth["header"].(string); exists {
 				header = h
 			}
-			req.Header.Set(header, os.ExpandEnv(key)) // Simplest case, or Bearer ...
+			if resolved, err := upstream.ResolveSecret(key); err == nil && resolved != "" {
+				req.Header.Set(header, resolved)
+			}
 		}
 	case config.AuthTypeBearer:
 		if token, ok := u.Auth["token"].(string); ok {
-			req.Header.Set("Authorization", "Bearer "+os.ExpandEnv(token))
+			if resolved, err := upstream.ResolveSecret(token); err == nil && resolved != "" {
+				req.Header.Set("Authorization", "Bearer "+resolved)
+			}
 		}
 	case config.AuthTypeForward:
 		// Forward the Authorization header from the original client request
@@ -593,8 +773,75 @@ func (p *Proxy) injectAuth(originalHeaders http.Header, req *http.Request, u con
 				req.Header.Set(headerToForward, val)
 			}
 		}
+	case config.AuthTypeClientCreds:
+		if p.oauthMgr != nil {
+			tokenURL, _ := u.Auth["token_url"].(string)
+			clientID, _ := u.Auth["client_id"].(string)
+			clientSecret, _ := u.Auth["client_secret"].(string)
+			scope, _ := u.Auth["scope"].(string)
+			if tok, err := p.oauthMgr.GetClientCredentialsToken(ctx, u.ID, tokenURL, clientID, clientSecret, scope); err == nil {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			} else {
+				slog.Warn("OAuth2 client_credentials fetch failed", "upstream", u.ID, "err", err)
+			}
+		}
+	case config.AuthTypeTokenExchange:
+		if p.oauthMgr != nil && principal != nil {
+			tokenURL, _ := u.Auth["token_url"].(string)
+			clientID, _ := u.Auth["client_id"].(string)
+			clientSecret, _ := u.Auth["client_secret"].(string)
+			audience, _ := u.Auth["audience"].(string)
+			scope, _ := u.Auth["scope"].(string)
+			if tok, err := p.oauthMgr.ExchangeToken(ctx, u.ID, principal.Subject, tokenURL, clientID, clientSecret, principal.RawToken, audience, scope); err == nil {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			} else {
+				slog.Warn("RFC 8693 token exchange failed", "upstream", u.ID, "subject", principal.Subject, "err", err)
+			}
+		}
 	}
-	// TODO: Add mTLS support in client creation, not here
+
+	// Outbound Identity Propagation (Signed JWT / Taintwall gw_tok / Claims Header)
+	switch strings.ToLower(strings.TrimSpace(u.IdentityForwarding.Mode)) {
+	case "claims_header":
+		if principal != nil {
+			hdr := u.IdentityForwarding.Header
+			if hdr == "" {
+				hdr = "X-Veilgate-Identity"
+			}
+			b, _ := json.Marshal(map[string]any{
+				"subject":     principal.Subject,
+				"auth_method": principal.AuthMethod,
+				"spiffe_id":   principal.SPIFFEID,
+				"roles":       principal.Roles,
+				"scopes":      principal.Scopes,
+			})
+			req.Header.Set(hdr, string(b))
+		}
+	case "signed_jwt":
+		if p.signer != nil && principal != nil {
+			hdr := u.IdentityForwarding.Header
+			if hdr == "" {
+				hdr = "X-Veilgate-Identity"
+			}
+			if tok, err := p.signer.MintIdentityJWT(principal, u.IdentityForwarding.Audience, sessionID); err == nil {
+				req.Header.Set(hdr, tok)
+			}
+		}
+	case "taintwall_gwtok":
+		if p.signer != nil && principal != nil {
+			hdr := u.IdentityForwarding.Header
+			if hdr == "" {
+				hdr = "Authorization"
+			}
+			if tok, err := p.signer.MintTaintwallGwTok(principal, u.IdentityForwarding.Audience, sessionID); err == nil {
+				if strings.EqualFold(hdr, "Authorization") {
+					req.Header.Set(hdr, "Bearer "+tok)
+				} else {
+					req.Header.Set(hdr, tok)
+				}
+			}
+		}
+	}
 }
 
 func (p *Proxy) writeRPCError(w http.ResponseWriter, id any, code int, msg string) {
@@ -663,10 +910,24 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Strip client-supplied lineage headers before auth resolution.
+	r.Header.Del("X-Owner-Subject")
+	r.Header.Del("X-Act-Chain")
+
 	// Rate Limit Check (SSE Message)
+	principal := auth.FromContext(r.Context())
 	apiKey := r.Header.Get("X-API-Key")
 	role := p.policy.GetRole(apiKey)
-	if !p.allowRequest(apiKey, role) {
+	rlKey := apiKey
+	if principal != nil {
+		if r := principal.PrimaryRole(); r != "" {
+			role = r
+		}
+		if principal.Subject != "" {
+			rlKey = principal.Subject
+		}
+	}
+	if !p.allowRequest(rlKey, role) {
 		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -681,10 +942,17 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 	originalHeaders := sessionState.Headers
 
 	// Fall back to API key captured on the SSE stream if not repeated on POST /message
-	if apiKey == "" && originalHeaders != nil {
+	if principal == nil && apiKey == "" && originalHeaders != nil {
 		apiKey = originalHeaders.Get("X-API-Key")
 		role = p.policy.GetRole(apiKey)
 	}
+
+	resolvedSessionID := auth.ResolveSessionID(principal, r.Header.Get("X-Session-ID"))
+	if resolvedSessionID == "" {
+		resolvedSessionID = sessionID
+	}
+	reqAgentID := strings.TrimSpace(r.Header.Get("X-Agent-ID"))
+	reqTraceID := parseTraceparent(r.Header.Get("traceparent"))
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	body, err := io.ReadAll(r.Body)
@@ -698,6 +966,16 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 	if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
 		remoteAddr = r.TLS.PeerCertificates[0].Subject.CommonName
 	}
+	userIdentity := remoteAddr
+	authMethod := ""
+	spiffeID := ""
+	if principal != nil {
+		if principal.Subject != "" {
+			userIdentity = principal.Subject
+		}
+		authMethod = principal.AuthMethod
+		spiffeID = principal.SPIFFEID
+	}
 	reqRole := role
 
 	// 202 Accepted - processing async
@@ -709,7 +987,12 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 		auditRec := &audit.AuditRecord{
 			Timestamp:    time.Now(),
 			EventID:      uuid.New().String(),
-			UserIdentity: remoteAddr,
+			SessionID:    resolvedSessionID,
+			AgentID:      reqAgentID,
+			TraceID:      reqTraceID,
+			UserIdentity: userIdentity,
+			AuthMethod:   authMethod,
+			SPIFFEID:     spiffeID,
 			Action:       "sse_request",
 			InputHash:    audit.ComputeHash(body),
 			Status:       "pending",
@@ -759,13 +1042,15 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			metrics.PolicyEvaluationsTotal.WithLabelValues("allow_tool", reqRole, "allow").Inc()
 
-			// Input DLP Scan
-			if valid, reason := p.scanner.ScanInput(string(req.Params)); !valid {
-				metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
-				auditRec.Status = "security_block_input"
-				auditRec.Log()
-				p.sendSessionError(sessionState, req.ID, -32003, "Security Block: "+reason)
-				return
+			// Input DLP Scan (JSON-aware + race-safe)
+			if sc := p.getScanner(); sc != nil {
+				if valid, reason := scanner.ScanJSONArguments(sc, req.Params); !valid {
+					metrics.DLPViolationsTotal.WithLabelValues("input").Inc()
+					auditRec.Status = "security_block_input"
+					auditRec.Log()
+					p.sendSessionError(sessionState, req.ID, -32003, "Security Block: "+reason)
+					return
+				}
 			}
 
 			// Split upstream_tool
@@ -796,9 +1081,9 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			req.Params = json.RawMessage(newParams)
 			newBody, _ := json.Marshal(req)
 
-			// Forward using the original SSE connection headers
+			// Forward using the original SSE connection headers + verified principal/session lineage
 			startTime := time.Now()
-			resp, err := p.forward(originalHeaders, upstream, newBody)
+			resp, err := p.forwardWithPrincipal(context.Background(), originalHeaders, upstream, newBody, principal, resolvedSessionID)
 			auditRec.Latency = time.Since(startTime).Milliseconds()
 			if err != nil {
 				auditRec.Status = "error_upstream"
@@ -808,11 +1093,29 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			defer resp.Body.Close()
 
-			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-			// DLP: Scan output before sending to client
-			safeResp := p.scanner.ScanOutput(string(respBytes))
+			respBytes, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+			if readErr != nil {
+				auditRec.Status = "error_read_response"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32002, "Failed to read upstream response")
+				return
+			}
+			if int64(len(respBytes)) > maxBodyBytes {
+				auditRec.Status = "error_response_too_large"
+				auditRec.Log()
+				p.sendSessionError(sessionState, req.ID, -32002, "Upstream response exceeds maximum allowed size")
+				return
+			}
+			// DLP: Legacy SSE cannot attach per-message X-DLP-Hits headers (headers were sent on GET /sse),
+			// so always retain redaction on this transport.
+			safeResp := string(respBytes)
+			redacted := false
+			if sc := p.getScanner(); sc != nil {
+				safeResp = sc.ScanOutput(safeResp)
+				redacted = safeResp != string(respBytes)
+			}
 			auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
-			if safeResp != string(respBytes) {
+			if redacted {
 				auditRec.Status = "success_redacted"
 			} else {
 				auditRec.Status = "success"
@@ -939,6 +1242,13 @@ func (p *Proxy) AggregateTools(id any, role string) JSONRPCResp {
 					mu.Lock()
 					for _, t := range r.Result.Tools {
 						namespacedName := fmt.Sprintf("%s_%s", u.ID, t.Name)
+						// Verify tool definition hash pin (anti-rug-pull)
+						if p.pinner != nil {
+							res := p.pinner.VerifyTool(namespacedName, t.Description, t.InputSchema)
+							if !res.Allowed {
+								continue
+							}
+						}
 						t.Name = namespacedName
 						allTools = append(allTools, t)
 					}

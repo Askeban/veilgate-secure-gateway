@@ -2,6 +2,7 @@ server:
   addr: ":8080"
   mtls: false
   sse_enabled: true
+  streamable_http_enabled: true
   aggregation_enabled: true
 
   # Policy Engine: "local" (policy.json) or "opa" (Remote OPA)
@@ -26,6 +27,35 @@ server:
     addr: "localhost:6379"
     db: 0
     password: ""
+
+auth:
+  require_auth: false
+  api_keys:
+    enabled: true
+  # MCP OAuth 2.1 Protected Resource Metadata (RFC 9728)
+  mcp_oauth:
+    enabled: false
+    resource_url: "https://mcp.corp.internal"
+    authorization_servers: ["https://idp.corp.internal/realms/prod"]
+    scopes_supported: ["mcp:read", "mcp:write"]
+  # Enterprise OIDC / OAuth 2.1 Bearer JWT (JWKS)
+  jwt:
+    enabled: false
+    jwks_url: "https://idp.corp.internal/realms/prod/protocol/openid-connect/certs"
+    issuer: "https://idp.corp.internal/realms/prod"
+    audience: "https://mcp.corp.internal"
+    roles_claim: "realm_access.roles"
+  # SPIFFE / SPIRE Workload Identity (X.509-SVID mTLS & JWT-SVID)
+  spiffe:
+    enabled: false
+    socket_path: "unix:///run/spire/sockets/agent.sock"
+    trust_domains: ["corp.internal"]
+    jwt_svid_audience: "https://mcp.corp.internal"
+  # Taintwall Mode B gw_tok.<jwt> Interoperability (EdDSA / ES256)
+  taintwall_gwtok:
+    enabled: false
+    issuer: "taintwall"
+    audience: "veilgate"
 
 log:
   level: "info"

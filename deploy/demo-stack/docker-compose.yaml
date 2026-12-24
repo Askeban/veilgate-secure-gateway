@@ -1,0 +1,42 @@
+# 1-Command Enterprise Demo Stack: Veilgate + OPA + Stdio Filesystem MCP Adapter
+# Run: docker compose -f deploy/demo-stack/docker-compose.yaml up --build
+services:
+  veilgate:
+    build:
+      context: ../../
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      - SMG_SERVER_ADDR=:8080
+      - SMG_SERVER_STREAMABLE_HTTP_ENABLED=true
+      - SMG_SERVER_SSE_ENABLED=true
+      - SMG_LOG_LEVEL=info
+      - SMG_LOG_FORMAT=json
+    depends_on:
+      - fs-mcp
+      - opa
+    networks:
+      - veilgate-net
+
+  opa:
+    image: openpolicyagent/opa:latest
+    command: ["run", "--server", "--addr", ":8181"]
+    ports:
+      - "8181:8181"
+    networks:
+      - veilgate-net
+
+  fs-mcp:
+    build:
+      context: ../../
+      dockerfile: deploy/Adapter.Dockerfile
+    command: ["--cmd", "npx", "--args", "-y @modelcontextprotocol/server-filesystem /tmp"]
+    ports:
+      - "9091:9090"
+    networks:
+      - veilgate-net
+
+networks:
+  veilgate-net:
+    driver: bridge

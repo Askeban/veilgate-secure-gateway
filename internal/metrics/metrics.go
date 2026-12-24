@@ -80,6 +80,14 @@ var (
 		[]string{"pattern"},
 	)
 
+	DLPAnnotationsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mcp_gateway_dlp_annotations_total",
+			Help: "Total number of output streams annotated non-destructively in paired mode",
+		},
+		[]string{"pattern"},
+	)
+
 	// --- Cache Metrics ---
 	CacheHitsTotal = promauto.NewCounter(
 		prometheus.CounterOpts{
