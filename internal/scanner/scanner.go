@@ -39,6 +39,35 @@ func NewBasicScanner() *BasicScanner {
 	return NewBasicScannerFromRules("")
 }
 
+// NewBasicScannerFromRulesStrict loads DLP rules strictly and returns an error if the
+// file cannot be read or parsed, enabling safe hot-reload without silently downgrading
+// an active custom scanner to built-in defaults.
+func NewBasicScannerFromRulesStrict(rulesPath string) (*BasicScanner, error) {
+	if strings.TrimSpace(rulesPath) == "" {
+		return nil, fmt.Errorf("dlp rules path is empty")
+	}
+	b, err := os.ReadFile(rulesPath)
+	if err != nil {
+		return nil, fmt.Errorf("read dlp rules %q: %w", rulesPath, err)
+	}
+	var rules DLPRules
+	if err := json.Unmarshal(b, &rules); err != nil {
+		return nil, fmt.Errorf("parse dlp rules %q: %w", rulesPath, err)
+	}
+	compiled := make([]*regexp.Regexp, 0, len(rules.OutputRedactPatterns))
+	for _, pattern := range rules.OutputRedactPatterns {
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("compile dlp regex %q: %w", pattern, err)
+		}
+		compiled = append(compiled, re)
+	}
+	return &BasicScanner{
+		rules:           rules,
+		compiledRegexes: compiled,
+	}, nil
+}
+
 // NewBasicScannerFromRules loads DLP rules from a JSON file.
 // Falls back to sensible defaults if path is empty or file fails to load.
 func NewBasicScannerFromRules(rulesPath string) *BasicScanner {
@@ -115,7 +144,7 @@ func (s *BasicScanner) ScanOutputAnnotate(output string) []string {
 	for idx, re := range s.compiledRegexes {
 		if re.MatchString(output) {
 			ruleID := fmt.Sprintf("dlp_pattern_%d", idx)
-			metrics.DLPRedactionsTotal.WithLabelValues(ruleID).Inc()
+			metrics.DLPAnnotationsTotal.WithLabelValues(ruleID).Inc()
 			hits = append(hits, ruleID)
 		}
 	}

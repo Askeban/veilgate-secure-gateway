@@ -29,6 +29,15 @@ func NewTokenScannerFromRules(rulesPath string) *TokenScanner {
 	}
 }
 
+// NewTokenScannerFromRulesStrict strictly loads DLP rules for safe hot-reload.
+func NewTokenScannerFromRulesStrict(rulesPath string) (*TokenScanner, error) {
+	bs, err := NewBasicScannerFromRulesStrict(rulesPath)
+	if err != nil {
+		return nil, err
+	}
+	return &TokenScanner{BasicScanner: bs}, nil
+}
+
 func (s *TokenScanner) ScanStream(src io.Reader, dst io.Writer) error {
 	scanner := bufio.NewScanner(src)
 	buf := make([]byte, 0, 64*1024)

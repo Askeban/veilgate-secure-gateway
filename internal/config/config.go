@@ -239,6 +239,8 @@ func newViper() *viper.Viper {
 	v.SetDefault("server::aggregation_enabled", false)
 	v.SetDefault("auth::api_keys::enabled", true)
 	v.SetDefault("server::dlp_rules_path", "dlp_rules.json")
+	v.SetDefault("server::paired_mode", false)
+	v.SetDefault("server::output_dlp_action", "")
 	v.SetDefault("server::rate_limit::default_rps", 10)
 	v.SetDefault("server::rate_limit::default_burst", 20)
 	v.SetDefault("server::redis::enabled", false)

@@ -239,7 +239,12 @@ func (p *Proxy) ReloadConfig(cfg *config.Config) {
 
 	var reloadedScanner scanner.StreamInspector
 	if cfg.Server.DLPRulesPath != "" {
-		reloadedScanner = scanner.NewTokenScannerFromRules(cfg.Server.DLPRulesPath)
+		sc, err := scanner.NewTokenScannerFromRulesStrict(cfg.Server.DLPRulesPath)
+		if err != nil {
+			slog.Error("Config reload: failed to load DLP rules, retaining active scanner", "path", cfg.Server.DLPRulesPath, "err", err)
+		} else {
+			reloadedScanner = sc
+		}
 	}
 
 	p.mu.Lock()
@@ -669,16 +674,16 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request) {
 	auditRec.OutputHash = audit.ComputeHash(respBodyBytes)
 
 	if upstreamResp.StatusCode != http.StatusOK {
-		// Never log raw upstream error bodies (may contain secrets); scan before returning.
+		// Never log raw upstream error bodies (may contain secrets); redact emitted error envelope.
 		slog.Error("Upstream responded with non-200 status", "upstream", upstreamID, "status", upstreamResp.StatusCode, "bytes", len(respBodyBytes), "output_hash", auditRec.OutputHash)
-		safeErrBody, _, dlpHits := p.scanOutputWithPolicy(string(respBodyBytes))
 		stripDLPHeaders(w.Header())
-		if len(dlpHits) > 0 {
-			w.Header().Set("X-DLP-Hits", strings.Join(dlpHits, ","))
-		}
 		var rpcErrResp JSONRPCResp
-		if json.Unmarshal([]byte(safeErrBody), &rpcErrResp) == nil && rpcErrResp.Error != nil {
-			p.writeRPCError(w, req.ID, rpcErrResp.Error.Code, rpcErrResp.Error.Message)
+		if json.Unmarshal(respBodyBytes, &rpcErrResp) == nil && rpcErrResp.Error != nil {
+			errMsg := rpcErrResp.Error.Message
+			if sc := p.getScanner(); sc != nil {
+				errMsg = sc.ScanOutput(errMsg)
+			}
+			p.writeRPCError(w, req.ID, rpcErrResp.Error.Code, errMsg)
 		} else {
 			p.writeRPCError(w, req.ID, -32002, fmt.Sprintf("Upstream error: status %d", upstreamResp.StatusCode))
 		}
@@ -1101,13 +1106,17 @@ func (p *Proxy) HandleSSEMessage(w http.ResponseWriter, r *http.Request) {
 				p.sendSessionError(sessionState, req.ID, -32002, "Upstream response exceeds maximum allowed size")
 				return
 			}
-			// DLP: Scan output before sending to client (respects paired_mode annotate vs standalone redact)
-			safeResp, redacted, dlpHits := p.scanOutputWithPolicy(string(respBytes))
+			// DLP: Legacy SSE cannot attach per-message X-DLP-Hits headers (headers were sent on GET /sse),
+			// so always retain redaction on this transport.
+			safeResp := string(respBytes)
+			redacted := false
+			if sc := p.getScanner(); sc != nil {
+				safeResp = sc.ScanOutput(safeResp)
+				redacted = safeResp != string(respBytes)
+			}
 			auditRec.OutputHash = audit.ComputeHash([]byte(safeResp))
 			if redacted {
 				auditRec.Status = "success_redacted"
-			} else if len(dlpHits) > 0 {
-				auditRec.Status = "success_annotated"
 			} else {
 				auditRec.Status = "success"
 			}

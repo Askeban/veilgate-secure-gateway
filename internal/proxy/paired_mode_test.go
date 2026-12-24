@@ -143,4 +143,24 @@ func TestPairedMode_AnnotatePreservesRawSecretAndSetsXDLPHeader(t *testing.T) {
 	if strings.Contains(rec5.Body.String(), "sk-9876543210abcdef") {
 		t.Fatalf("non-200 upstream error echoed raw secret: %s", rec5.Body.String())
 	}
+
+	// 6. Blocked JSON map key must still be rejected by ScanJSONArguments
+	rec6 := httptest.NewRecorder()
+	req6 := httptest.NewRequest(http.MethodPost, "/mcp/vault", strings.NewReader(`{"jsonrpc":"2.0","id":5,"method":"vault_readSecret","params":{"rm -rf /":true}}`))
+	req6.Header.Set("X-API-Key", "test-key")
+	pStandalone.HandleRequest(rec6, req6)
+	if !strings.Contains(rec6.Body.String(), "-32003") {
+		t.Fatalf("blocked JSON key was not rejected: %s", rec6.Body.String())
+	}
+
+	// 7. ReloadConfig with unreadable DLP rules file must retain existing active scanner
+	before := pStandalone.getScanner()
+	pStandalone.ReloadConfig(&config.Config{
+		Server: config.ServerConfig{
+			DLPRulesPath: "/nonexistent/path/dlp_rules.json",
+		},
+	})
+	if pStandalone.getScanner() != before {
+		t.Fatal("ReloadConfig replaced active scanner with fallback on unreadable rules file")
+	}
 }
