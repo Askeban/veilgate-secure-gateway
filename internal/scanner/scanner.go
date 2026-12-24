@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"regexp"
@@ -21,6 +22,12 @@ type DLPRules struct {
 type Inspector interface {
 	ScanInput(input string) (bool, string)
 	ScanOutput(output string) string
+}
+
+// OutputAnnotator inspects output payloads non-destructively and returns matched rule IDs
+// (never raw secret substrings) for paired_mode `X-DLP-Hits` propagation to Taintwall.
+type OutputAnnotator interface {
+	ScanOutputAnnotate(output string) []string
 }
 
 type BasicScanner struct {
@@ -90,12 +97,27 @@ func (s *BasicScanner) ScanOutput(output string) string {
 	if replacement == "" {
 		replacement = "[REDACTED]"
 	}
-	for _, re := range s.compiledRegexes {
+	for idx, re := range s.compiledRegexes {
 		if re.MatchString(result) {
-			// Increment the metric specifically for this matched regex pattern
-			metrics.DLPRedactionsTotal.WithLabelValues(re.String()).Inc()
+			// Increment the metric using a stable rule ID (never expose raw org regex patterns on /metrics)
+			metrics.DLPRedactionsTotal.WithLabelValues(fmt.Sprintf("dlp_pattern_%d", idx)).Inc()
 			result = re.ReplaceAllString(result, replacement)
 		}
 	}
 	return result
+}
+
+// ScanOutputAnnotate checks compiled output DLP patterns without modifying bytes,
+// returning stable rule IDs ("dlp_pattern_<idx>") so paired Taintwall can mint «sec:<32-hex>» handles.
+func (s *BasicScanner) ScanOutputAnnotate(output string) []string {
+	metrics.DLPScansTotal.Inc()
+	var hits []string
+	for idx, re := range s.compiledRegexes {
+		if re.MatchString(output) {
+			ruleID := fmt.Sprintf("dlp_pattern_%d", idx)
+			metrics.DLPRedactionsTotal.WithLabelValues(ruleID).Inc()
+			hits = append(hits, ruleID)
+		}
+	}
+	return hits
 }

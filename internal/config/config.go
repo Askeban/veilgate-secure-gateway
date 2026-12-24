@@ -114,7 +114,9 @@ type ServerConfig struct {
 	AggregationEnabled    bool `mapstructure:"aggregation_enabled"`
 
 	// DLP
-	DLPRulesPath string `mapstructure:"dlp_rules_path"` // Path to dlp_rules.json
+	DLPRulesPath    string `mapstructure:"dlp_rules_path"`    // Path to dlp_rules.json
+	PairedMode      bool   `mapstructure:"paired_mode"`       // True when paired behind Taintwall (defaults output_dlp_action to "annotate")
+	OutputDLPAction string `mapstructure:"output_dlp_action"` // "redact" (standalone default) or "annotate" (paired_mode default)
 
 	// Audit
 	Audit AuditConfig `mapstructure:"audit"`
@@ -124,6 +126,23 @@ type ServerConfig struct {
 
 	// Distributed State (Redis)
 	Redis RedisConfig `mapstructure:"redis"`
+}
+
+// EffectiveOutputDLPAction returns the resolved output DLP action ("redact" or "annotate").
+// Standalone Veilgate defaults to "redact"; when paired_mode is enabled (running behind Taintwall),
+// it defaults to "annotate" so Taintwall can virtualize raw secrets into «sec:<32-hex>» handles.
+func (s ServerConfig) EffectiveOutputDLPAction() string {
+	switch strings.ToLower(strings.TrimSpace(s.OutputDLPAction)) {
+	case "annotate":
+		return "annotate"
+	case "redact":
+		return "redact"
+	default:
+		if s.PairedMode {
+			return "annotate"
+		}
+		return "redact"
+	}
 }
 
 type OPAConfig struct {
